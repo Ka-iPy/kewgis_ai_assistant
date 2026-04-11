@@ -3,6 +3,10 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+# Cloudflare (and similar) often returns HTTP 403 "error code: 1010" for the default
+# Python-urllib User-Agent (browser integrity / bot heuristics). Use an explicit app UA.
+_DEFAULT_UA = "KewGIS-AI-Assistant/0.1 (QGIS plugin; OpenAI-compatible chat client)"
+
 
 class AiClientError(Exception):
     pass
@@ -17,7 +21,11 @@ def chat_completion(
 ) -> str:
     payload: dict[str, Any] = {"model": model, "messages": messages}
     data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "User-Agent": _DEFAULT_UA,
+    }
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
 
