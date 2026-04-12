@@ -1,9 +1,9 @@
 [general]
 name=KewGIS AI Assistant
 description=Dockable panel to chat with an OpenAI-compatible LLM using your project context.
-about=Connects to any OpenAI-compatible HTTP API (OpenAI, local Ollama with OpenAI shim, etc.). Configure endpoint, model, and API key in Settings. Optionally includes the active layer and project title in each request. API keys are stored in QGIS settings on this machine; use a dedicated key with low limits when possible.
+about=Connects to any OpenAI-compatible HTTP API (OpenAI, local Ollama with OpenAI shim, etc.). Configure endpoint, model, and API key in Settings. Optionally includes the active layer and project title in each request. When the model supports OpenAI-style function calling, the assistant can create memory layers, add WKT features, and edit attributes via tools. API keys are stored in QGIS settings on this machine; use a dedicated key with low limits when possible.
 category=Plugins
-version=0.1.0
+version=0.2.0
 qgisMinimumVersion=4.0
 qgisMaximumVersion=4.99
 icon=icons/icon.svg

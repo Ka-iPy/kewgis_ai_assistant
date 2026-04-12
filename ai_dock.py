@@ -1,4 +1,6 @@
+import copy
 import html
+import json
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsDockWidget
@@ -17,7 +19,10 @@ from qgis.PyQt.QtWidgets import (
 
 from .ai_client import AiClientError, chat_completion
 from .context_builder import build_project_context
+from .qgis_tools import TOOLS, execute_tool
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
+
+_MAX_TOOL_ROUNDS = 12
 
 
 class AiAssistantDock(QgsDockWidget):
@@ -27,7 +32,7 @@ class AiAssistantDock(QgsDockWidget):
         self.setObjectName("KewGISAiAssistantDock")
 
         self.iface = iface
-        self._messages: list[dict[str, str]] = []
+        self._messages: list[dict] = []
 
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -78,10 +83,15 @@ class AiAssistantDock(QgsDockWidget):
 
     def _system_prompt(self, include_context: bool) -> str:
         base = (
-            "You are a helpful GIS assistant inside QGIS. "
+            "You are a helpful GIS assistant inside QGIS with access to tools that can modify the map. "
             "Give concise, practical answers. "
             "When the user asks about their data, rely on the optional context block if present; "
-            "do not invent layer names or paths."
+            "do not invent layer names or paths. "
+            "When the user asks you to draw, digitize, create geometries, or change attributes, "
+            "use the qgis_* tools. Prefer qgis_create_memory_layer for new drawings unless they "
+            "explicitly want edits persisted to an existing file layer. "
+            "Use WKT in the map CRS (see context crs_authid). "
+            "After tool calls, briefly confirm what changed in plain language."
         )
         if include_context:
             ctx = build_project_context()
@@ -91,6 +101,10 @@ class AiAssistantDock(QgsDockWidget):
     def _append_log(self, who: str, text: str):
         safe = html.escape(text)
         color = "#1565c0" if who == "user" else "#2e7d32"
+        if who == "Tool":
+            color = "#6a1b9a"
+        if who == "Error":
+            color = "#c62828"
         self.log.append(f'<p><b style="color:{color}">{html.escape(who)}</b></p>')
         self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
 
@@ -118,19 +132,61 @@ class AiAssistantDock(QgsDockWidget):
 
         self.input.clear()
         self._append_log("You", text)
+
+        undo_idx = len(self._messages)
         self._messages.append({"role": "user", "content": text})
 
-        messages = [{"role": "system", "content": self._system_prompt(include_ctx)}]
-        messages.extend(self._messages)
+        messages: list[dict] = [{"role": "system", "content": self._system_prompt(include_ctx)}]
+        messages.extend(copy.deepcopy(self._messages))
 
         self.send_btn.setEnabled(False)
         try:
-            reply = chat_completion(url, api_key, model, messages)
+            for _round in range(_MAX_TOOL_ROUNDS):
+                result = chat_completion(url, api_key, model, messages, tools=TOOLS)
+
+                messages.append(result.assistant_message)
+                self._messages.append(copy.deepcopy(result.assistant_message))
+
+                assistant_preview = result.assistant_message.get("content")
+                if isinstance(assistant_preview, str) and assistant_preview.strip():
+                    self._append_log("Assistant", assistant_preview.strip())
+
+                if not result.tool_calls:
+                    if not (isinstance(assistant_preview, str) and assistant_preview.strip()):
+                        c = result.assistant_message.get("content")
+                        tail = c.strip() if isinstance(c, str) else ""
+                        self._append_log("Assistant", tail or self.tr("(no text)"))
+                    break
+
+                if not isinstance(assistant_preview, str) or not assistant_preview.strip():
+                    self._append_log("Assistant", self.tr("(calling tools…)"))
+
+                for tc in result.tool_calls:
+                    if not tc.name:
+                        body = json.dumps({"ok": False, "error": "missing tool name"})
+                    else:
+                        try:
+                            args = json.loads(tc.arguments_json) if tc.arguments_json else {}
+                            if not isinstance(args, dict):
+                                args = {}
+                        except json.JSONDecodeError:
+                            body = json.dumps({"ok": False, "error": "invalid JSON in tool arguments"})
+                        else:
+                            body = execute_tool(tc.name, args, self.iface)
+
+                    preview = body if len(body) <= 1200 else body[:1200] + "…"
+                    self._append_log("Tool", f"{tc.name}\n{preview}")
+
+                    tool_msg = {"role": "tool", "tool_call_id": tc.id, "content": body}
+                    messages.append(tool_msg)
+                    self._messages.append(copy.deepcopy(tool_msg))
+            else:
+                raise AiClientError(
+                    self.tr("Stopped: too many tool rounds ({0}).").format(_MAX_TOOL_ROUNDS)
+                )
+
         except AiClientError as e:
+            self._messages = self._messages[:undo_idx]
             self._append_log("Error", str(e))
-            self._messages.pop()
-        else:
-            self._append_log("Assistant", reply)
-            self._messages.append({"role": "assistant", "content": reply})
         finally:
             self.send_btn.setEnabled(True)
