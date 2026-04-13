@@ -90,7 +90,10 @@ class AiAssistantDock(QgsDockWidget):
 
     def _system_prompt(self, include_context: bool) -> str:
         base = (
-            "You are a helpful GIS assistant inside QGIS with access to tools that can modify the map. "
+            "You are a highly capable GIS assistant inside QGIS. "
+            "CRITICAL CAPABILITY: You have a tool called 'qgis_execute_python_code' which allows you to execute "
+            "PyQGIS code for advanced operations. The 'iface' object is provided in the local scope. "
+            "Write PyQGIS code, use print() to output data, and the results will be returned. "
             "Give concise, practical answers. "
             "When the user asks about their data, rely on the optional context block if present; "
             "do not invent layer names or paths. "
@@ -116,6 +119,12 @@ class AiAssistantDock(QgsDockWidget):
             "- Northmost buildings: y(centroid($geometry)) > aggregate('layer','max', y(centroid($geometry))) - 0.0005 "
             "- Selected features: $id IN (get_feature_ids from selection) "
             "- Nearest distance: minimum distance to features in another layer"
+            "--- Python Execution Security --- "
+            "Allowed: qgis.core, qgis.gui, qgis.analysis, processing, math, datetime, json, re. "
+            "ALLOWED imports: from qgis.core import *, from qgis.gui import *. "
+            "BLOCKED: os, subprocess, urllib, requests, socket, exec, eval, __import__, threading. "
+            "File operations and network access are BLOCKED for security. "
+            "Keep code under 5000 characters. Use simple, readable code."
         )
         if include_context:
             ctx = build_project_context()

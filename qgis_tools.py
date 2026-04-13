@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import sys
+import traceback
 from typing import Any, Callable, Optional
 
 from qgis.core import (
@@ -1242,6 +1246,152 @@ def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     agent = WorkflowAgent(iface, url, api_key, model)
     return agent.run(goal, context)
+
+
+@registry.register(
+    name="qgis_execute_python_code",
+    description=(
+        "Execute arbitrary Python code in the QGIS PyQGIS environment. "
+        "The 'iface' object is provided in the local scope. "
+        "Use this tool to perform ANY operation not covered by other specific tools, "
+        "including advanced styling, layouts, geometry manipulation, or UI changes. "
+        "Use print() to output results or data; the printed stdout will be returned to you. "
+        "Allowed modules: qgis.core, qgis.gui, qgis.analysis, processing, math, datetime. "
+        "File operations, network access, and system commands are BLOCKED for security."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string",
+                "description": "The PyQGIS Python script to execute. Keep under 5000 characters.",
+            },
+        },
+        "required": ["code"],
+    },
+)
+def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
+    import io
+    import contextlib
+    import traceback
+
+    from .guard_rails import GuardRails, GuardRailsViolation
+
+    code = args.get("code", "")
+    if not code:
+        raise ValueError("No code provided")
+
+    if len(code) > 5000:
+        raise ValueError("Code exceeds maximum length of 5000 characters")
+
+    guard = GuardRails()
+    violations = guard.validate_code(code)
+    if violations:
+        violation_msgs = [f"Line {v.line}: {v.message}" for v in violations]
+        raise ValueError(f"Security violation detected:\n" + "\n".join(violation_msgs))
+
+    safe_context = {
+        "iface": iface,
+        "QgsProject": __import__("qgis.core", fromlist=["QgsProject"]).QgsProject,
+        "QgsVectorLayer": __import__(
+            "qgis.core", fromlist=["QgsVectorLayer"]
+        ).QgsVectorLayer,
+        "QgsFeature": __import__("qgis.core", fromlist=["QgsFeature"]).QgsFeature,
+        "QgsGeometry": __import__("qgis.core", fromlist=["QgsGeometry"]).QgsGeometry,
+        "QgsFields": __import__("qgis.core", fromlist=["QgsFields"]).QgsFields,
+        "QgsField": __import__("qgis.core", fromlist=["QgsField"]).QgsField,
+        "QgsExpression": __import__(
+            "qgis.core", fromlist=["QgsExpression"]
+        ).QgsExpression,
+        "QgsPointXY": __import__("qgis.core", fromlist=["QgsPointXY"]).QgsPointXY,
+        "QgsPoint": __import__("qgis.core", fromlist=["QgsPoint"]).QgsPoint,
+        "QgsRectangle": __import__("qgis.core", fromlist=["QgsRectangle"]).QgsRectangle,
+        "QgsWkbTypes": __import__("qgis.core", fromlist=["QgsWkbTypes"]).QgsWkbTypes,
+        "QgsSpatialIndex": __import__(
+            "qgis.core", fromlist=["QgsSpatialIndex"]
+        ).QgsSpatialIndex,
+        "QgsFeatureRequest": __import__(
+            "qgis.core", fromlist=["QgsFeatureRequest"]
+        ).QgsFeatureRequest,
+        "processing": __import__("qgis.core", fromlist=["processing"]).processing,
+        "math": __import__("math"),
+        "datetime": __import__("datetime"),
+        "re": __import__("re"),
+        "json": __import__("json"),
+        "print": print,
+        "len": len,
+        "range": range,
+        "str": str,
+        "int": int,
+        "float": float,
+        "list": list,
+        "dict": dict,
+        "set": set,
+        "tuple": tuple,
+        "min": min,
+        "max": max,
+        "sum": sum,
+        "abs": abs,
+        "sorted": sorted,
+        "enumerate": enumerate,
+        "zip": zip,
+        "map": map,
+        "filter": filter,
+        "any": any,
+        "all": all,
+    }
+
+    safe_builtins = {
+        "len": len,
+        "range": range,
+        "str": str,
+        "int": int,
+        "float": float,
+        "bool": bool,
+        "list": list,
+        "dict": dict,
+        "tuple": tuple,
+        "set": set,
+        "min": min,
+        "max": max,
+        "sum": sum,
+        "abs": abs,
+        "round": round,
+        "sorted": sorted,
+        "enumerate": enumerate,
+        "zip": zip,
+        "map": map,
+        "filter": filter,
+        "any": any,
+        "all": all,
+        "isinstance": isinstance,
+        "type": type,
+        "hasattr": hasattr,
+        "getattr": getattr,
+        "setattr": setattr,
+        "print": print,
+    }
+
+    output = io.StringIO()
+    error_output = ""
+
+    try:
+        with contextlib.redirect_stdout(output):
+            exec(code, {"__builtins__": safe_builtins}, safe_context)
+    except Exception:
+        error_output = traceback.format_exc()
+
+    result_stdout = output.getvalue()[:2000]
+
+    try:
+        _refresh_canvas(iface)
+    except Exception:
+        pass
+
+    if error_output:
+        return {"ok": False, "stdout": result_stdout, "error": error_output}
+
+    return {"ok": True, "stdout": result_stdout}
 
 
 # =====================================================================
