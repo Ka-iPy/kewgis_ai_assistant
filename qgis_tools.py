@@ -5,8 +5,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import sys
 import traceback
+import urllib.parse
+import urllib.request
 from typing import Any, Callable, Optional
 
 from qgis.core import (
@@ -289,6 +292,14 @@ def _revert_renderer(layer_name: str, saved_renderer: Any) -> None:
 # =====================================================================
 
 
+def _coerce_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.lower() in ("true", "1", "yes", "on")
+    return bool(val)
+
+
 @registry.register(
     name="qgis_create_memory_layer",
     description=(
@@ -355,7 +366,7 @@ def _tool_create_memory_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     QgsProject.instance().addMapLayer(layer)
 
-    if args.get("make_active") and iface is not None:
+    if _coerce_bool(args.get("make_active")) and iface is not None:
         iface.setActiveLayer(layer)
 
     _refresh_canvas(iface)
@@ -1249,6 +1260,60 @@ def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
 
 
 @registry.register(
+    name="web_search",
+    description="Search the web for GIS info, definitions, or general knowledge not available in the QGIS project.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "max_results": {"type": "integer", "default": 5},
+        },
+        "required": ["query"],
+    },
+)
+def _tool_web_search(iface, args):
+    query = args["query"]
+    max_results = args.get("max_results", 5)
+
+    url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as res:
+            html = res.read().decode("utf-8", errors="replace")
+            results = []
+
+            # Extract titles
+            title_pattern = re.compile(r'<a[^>]*class="result__a"[^>]*>([^<]+)</a>')
+            titles = [
+                (m.group(1).strip(), m.start()) for m in title_pattern.finditer(html)
+            ]
+
+            # Extract snippet descriptions
+            snippet_pattern = re.compile(
+                r'class="result__snippet"[^>]*>([^<]+(?:<[^>]+>[^<]*)*)</a>'
+            )
+            for i, (title, pos) in enumerate(titles[:max_results]):
+                # Find next snippet after this title
+                snippet = ""
+                for sm in snippet_pattern.finditer(html):
+                    if sm.start() > pos:
+                        snippet = re.sub(r"<[^>]+>", " ", sm.group(1)).strip()
+                        snippet = " ".join(snippet.split())[:200]
+                        break
+
+                clean_title = re.sub(r"<[^>]+>", "", title).strip()
+                if clean_title:
+                    results.append(
+                        {"title": clean_title, "link": "", "snippet": snippet}
+                    )
+
+            return {"ok": True, "results": results}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@registry.register(
     name="qgis_execute_python_code",
     description=(
         "Execute arbitrary Python code in the QGIS PyQGIS environment. "
@@ -1271,8 +1336,8 @@ def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import io
     import contextlib
+    import io
     import traceback
 
     from .guard_rails import GuardRails, GuardRailsViolation
