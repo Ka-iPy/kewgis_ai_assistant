@@ -23,6 +23,9 @@ from .qgis_tools import TOOLS, execute_tool
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
 
 _MAX_TOOL_ROUNDS = 12
+_MAX_CONTEXT_MESSAGES = 6
+_MAX_TOOL_PAYLOAD = 2000
+AI_DOCK_INSTANCE = None
 
 
 class AiAssistantDock(QgsDockWidget):
@@ -33,6 +36,8 @@ class AiAssistantDock(QgsDockWidget):
 
         self.iface = iface
         self._messages: list[dict] = []
+        global AI_DOCK_INSTANCE
+        AI_DOCK_INSTANCE = self
 
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -45,7 +50,9 @@ class AiAssistantDock(QgsDockWidget):
         self.log.setFont(mono)
 
         self.input = QPlainTextEdit()
-        self.input.setPlaceholderText(self.tr("Ask about your map, data, or GIS workflow…"))
+        self.input.setPlaceholderText(
+            self.tr("Ask about your map, data, or GIS workflow…")
+        )
         self.input.setFixedHeight(72)
 
         row = QHBoxLayout()
@@ -91,7 +98,24 @@ class AiAssistantDock(QgsDockWidget):
             "use the qgis_* tools. Prefer qgis_create_memory_layer for new drawings unless they "
             "explicitly want edits persisted to an existing file layer. "
             "Use WKT in the map CRS (see context crs_authid). "
-            "After tool calls, briefly confirm what changed in plain language."
+            "After tool calls, briefly confirm what changed in plain language. "
+            "IMPORTANT: When the user asks to color, highlight, or style only certain features "
+            "(e.g. 'color dense areas red', 'highlight buildings near roads'), ALWAYS use "
+            "qgis_style_features_by_expression with a QGIS expression. NEVER color the entire layer "
+            "unless explicitly requested. Density can be approximated using nearest neighbor distance "
+            "or feature count within a buffer. "
+            "--- Geometry Rules --- "
+            "- Coordinates are NOT stored in attributes like osm_id or id. "
+            "- Always use geometry functions to get spatial info: "
+            "  * y(centroid($geometry)) returns latitude/Y coordinate "
+            "  * x(centroid($geometry)) returns longitude/X coordinate "
+            "- 'North' ALWAYS means higher Y values. "
+            "- For 'northmost features', use: y(centroid($geometry)) > max_y - tolerance "
+            "- Never guess spatial info from attribute fields. "
+            "--- Common Expressions --- "
+            "- Northmost buildings: y(centroid($geometry)) > aggregate('layer','max', y(centroid($geometry))) - 0.0005 "
+            "- Selected features: $id IN (get_feature_ids from selection) "
+            "- Nearest distance: minimum distance to features in another layer"
         )
         if include_context:
             ctx = build_project_context()
@@ -136,8 +160,10 @@ class AiAssistantDock(QgsDockWidget):
         undo_idx = len(self._messages)
         self._messages.append({"role": "user", "content": text})
 
-        messages: list[dict] = [{"role": "system", "content": self._system_prompt(include_ctx)}]
-        messages.extend(copy.deepcopy(self._messages))
+        messages: list[dict] = [
+            {"role": "system", "content": self._system_prompt(include_ctx)}
+        ]
+        messages.extend(copy.deepcopy(self._messages[-_MAX_CONTEXT_MESSAGES:]))
 
         self.send_btn.setEnabled(False)
         try:
@@ -152,13 +178,18 @@ class AiAssistantDock(QgsDockWidget):
                     self._append_log("Assistant", assistant_preview.strip())
 
                 if not result.tool_calls:
-                    if not (isinstance(assistant_preview, str) and assistant_preview.strip()):
+                    if not (
+                        isinstance(assistant_preview, str) and assistant_preview.strip()
+                    ):
                         c = result.assistant_message.get("content")
                         tail = c.strip() if isinstance(c, str) else ""
                         self._append_log("Assistant", tail or self.tr("(no text)"))
                     break
 
-                if not isinstance(assistant_preview, str) or not assistant_preview.strip():
+                if (
+                    not isinstance(assistant_preview, str)
+                    or not assistant_preview.strip()
+                ):
                     self._append_log("Assistant", self.tr("(calling tools…)"))
 
                 for tc in result.tool_calls:
@@ -166,23 +197,40 @@ class AiAssistantDock(QgsDockWidget):
                         body = json.dumps({"ok": False, "error": "missing tool name"})
                     else:
                         try:
-                            args = json.loads(tc.arguments_json) if tc.arguments_json else {}
+                            args = (
+                                json.loads(tc.arguments_json)
+                                if tc.arguments_json
+                                else {}
+                            )
                             if not isinstance(args, dict):
                                 args = {}
                         except json.JSONDecodeError:
-                            body = json.dumps({"ok": False, "error": "invalid JSON in tool arguments"})
+                            body = json.dumps(
+                                {"ok": False, "error": "invalid JSON in tool arguments"}
+                            )
                         else:
                             body = execute_tool(tc.name, args, self.iface)
 
                     preview = body if len(body) <= 1200 else body[:1200] + "…"
                     self._append_log("Tool", f"{tc.name}\n{preview}")
 
-                    tool_msg = {"role": "tool", "tool_call_id": tc.id, "content": body}
+                    safe_body = (
+                        body
+                        if len(body) <= _MAX_TOOL_PAYLOAD
+                        else body[:_MAX_TOOL_PAYLOAD] + "..."
+                    )
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": safe_body,
+                    }
                     messages.append(tool_msg)
                     self._messages.append(copy.deepcopy(tool_msg))
             else:
                 raise AiClientError(
-                    self.tr("Stopped: too many tool rounds ({0}).").format(_MAX_TOOL_ROUNDS)
+                    self.tr("Stopped: too many tool rounds ({0}).").format(
+                        _MAX_TOOL_ROUNDS
+                    )
                 )
 
         except AiClientError as e:

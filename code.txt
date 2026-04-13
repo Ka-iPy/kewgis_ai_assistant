@@ -1,0 +1,1975 @@
+The following is a digest of the repository "kewgis_ai_assistant".
+This digest is designed to be easily parsed by Large Language Models.
+
+--- SUMMARY ---
+Repository: kewgis_ai_assistant
+Files Analyzed: 11
+Total Text Size: 63.18 KB
+Estimated Tokens (text only): ~14,783
+
+--- DIRECTORY STRUCTURE ---
+kewgis_ai_assistant/
+├── .ruff_cache/
+│   ├── 0.15.10/
+│   │   └── 15680339413829680211 [binary]
+│   └── CACHEDIR.TAG
+├── icons/
+│   └── icon.svg
+├── __init__.py
+├── ai_client.py
+├── ai_dock.py
+├── context_builder.py
+├── metadata.txt
+├── plugin.py
+├── qgis_tools.py
+└── settings_dialog.py
+
+
+--- FILE CONTENTS ---
+============================================================
+FILE: .ruff_cache/CACHEDIR.TAG
+============================================================
+Signature: 8a477f597d28d172789f06886806bc55
+
+============================================================
+FILE: icons/icon.svg
+============================================================
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <rect width="24" height="24" rx="4" fill="#2e7d32"/>
+  <path fill="#ffffff" d="M7 9c0-1.66 1.34-3 3-3h1.5c.55 0 1-.45 1-1s-.45-1-1-1H10c-2.76 0-5 2.24-5 5v1H5c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1H7V9zm12 0v-1c0-2.76-2.24-5-5-5h-1.5c-.55 0-1 .45-1 1s.45 1 1 1H14c1.66 0 3 1.34 3 3v1h-1c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1h-2z"/>
+</svg>
+
+
+============================================================
+FILE: __init__.py
+============================================================
+def classFactory(iface):
+    from .plugin import KewGISAiAssistantPlugin
+
+    return KewGISAiAssistantPlugin(iface)
+
+
+============================================================
+FILE: ai_client.py
+============================================================
+import copy
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Optional
+
+# Cloudflare (and similar) often return HTTP 403 "error code: 1010" for the default
+# Python-urllib User-Agent (browser integrity / bot heuristics). Use an explicit app UA.
+_DEFAULT_UA = "KewGIS-AI-Assistant/0.2 (QGIS plugin; OpenAI-compatible chat client)"
+
+
+class AiClientError(Exception):
+    pass
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments_json: str
+
+
+@dataclass
+class ChatResult:
+    """Parsed assistant message from an OpenAI-compatible chat/completions response."""
+
+    assistant_message: dict[str, Any]
+    tool_calls: list[ToolCall]
+
+
+def _normalize_messages_for_payload(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return a deep copy safe to JSON-encode (some APIs are picky about extra keys)."""
+    return copy.deepcopy(messages)
+
+
+def chat_completion(
+    url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: Optional[list[dict[str, Any]]] = None,
+    timeout: int = 120,
+) -> ChatResult:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": _normalize_messages_for_payload(messages),
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    data = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "User-Agent": _DEFAULT_UA,
+    }
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise AiClientError(f"HTTP {e.code}: {detail or e.reason}") from e
+    except urllib.error.URLError as e:
+        raise AiClientError(str(e.reason if hasattr(e, "reason") else e)) from e
+
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as e:
+        raise AiClientError("Response was not valid JSON.") from e
+
+    try:
+        choice = parsed["choices"][0]
+        msg = choice["message"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise AiClientError(f"Unexpected API response shape: {body[:500]}") from e
+
+    if not isinstance(msg, dict):
+        raise AiClientError("Assistant message was not an object.")
+
+    assistant_message = copy.deepcopy(msg)
+    if "role" not in assistant_message:
+        assistant_message["role"] = "assistant"
+
+    tool_calls: list[ToolCall] = []
+    raw_tcs = assistant_message.get("tool_calls") or []
+    if isinstance(raw_tcs, list):
+        for tc in raw_tcs:
+            if not isinstance(tc, dict):
+                continue
+            tid = str(tc.get("id") or "")
+            func = tc.get("function")
+            if not isinstance(func, dict):
+                continue
+            name = str(func.get("name") or "")
+            args = func.get("arguments", "")
+            if isinstance(args, dict):
+                args = json.dumps(args, ensure_ascii=False)
+            elif args is None:
+                args = "{}"
+            else:
+                args = str(args)
+            tool_calls.append(ToolCall(id=tid, name=name, arguments_json=args))
+
+    return ChatResult(assistant_message=assistant_message, tool_calls=tool_calls)
+
+
+============================================================
+FILE: ai_dock.py
+============================================================
+import copy
+import html
+import json
+
+from qgis.core import QgsSettings
+from qgis.gui import QgsDockWidget
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QFont
+from qgis.PyQt.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .ai_client import AiClientError, chat_completion
+from .context_builder import build_project_context
+from .qgis_tools import TOOLS, execute_tool
+from .settings_dialog import SETTINGS_GROUP, SettingsDialog
+
+_MAX_TOOL_ROUNDS = 12
+_MAX_CONTEXT_MESSAGES = 6
+_MAX_TOOL_PAYLOAD = 2000
+AI_DOCK_INSTANCE = None
+
+
+class AiAssistantDock(QgsDockWidget):
+    def __init__(self, iface, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(self.tr("KewGIS AI Assistant"))
+        self.setObjectName("KewGISAiAssistantDock")
+
+        self.iface = iface
+        self._messages: list[dict] = []
+        global AI_DOCK_INSTANCE
+        AI_DOCK_INSTANCE = self
+
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(4, 4, 4, 4)
+
+        self.log = QTextBrowser()
+        self.log.setOpenExternalLinks(True)
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        self.log.setFont(mono)
+
+        self.input = QPlainTextEdit()
+        self.input.setPlaceholderText(
+            self.tr("Ask about your map, data, or GIS workflow…")
+        )
+        self.input.setFixedHeight(72)
+
+        row = QHBoxLayout()
+        self.send_btn = QPushButton(self.tr("Send"))
+        self.send_btn.setDefault(True)
+        self.send_btn.clicked.connect(self._on_send)
+        self.clear_btn = QPushButton(self.tr("Clear chat"))
+        self.clear_btn.clicked.connect(self._clear_chat)
+        self.settings_btn = QPushButton(self.tr("Settings…"))
+        self.settings_btn.clicked.connect(self._open_settings)
+        row.addWidget(self.send_btn)
+        row.addWidget(self.clear_btn)
+        row.addStretch()
+        row.addWidget(self.settings_btn)
+
+        layout.addWidget(QLabel(self.tr("Conversation")))
+        layout.addWidget(self.log, stretch=1)
+        layout.addWidget(self.input)
+        layout.addLayout(row)
+
+        self.setWidget(body)
+
+    def _settings(self) -> QgsSettings:
+        return QgsSettings()
+
+    def _read_config(self) -> tuple[str, str, str, bool]:
+        s = self._settings()
+        s.beginGroup(SETTINGS_GROUP)
+        url = s.value("api_endpoint", "https://api.openai.com/v1/chat/completions", str)
+        key = s.value("api_key", "", str)
+        model = s.value("model", "gpt-4o-mini", str)
+        ctx = s.value("include_context", True, type=bool)
+        s.endGroup()
+        return url, key, model, ctx
+
+    def _system_prompt(self, include_context: bool) -> str:
+        base = (
+            "You are a helpful GIS assistant inside QGIS with access to tools that can modify the map. "
+            "Give concise, practical answers. "
+            "When the user asks about their data, rely on the optional context block if present; "
+            "do not invent layer names or paths. "
+            "When the user asks you to draw, digitize, create geometries, or change attributes, "
+            "use the qgis_* tools. Prefer qgis_create_memory_layer for new drawings unless they "
+            "explicitly want edits persisted to an existing file layer. "
+            "Use WKT in the map CRS (see context crs_authid). "
+            "After tool calls, briefly confirm what changed in plain language. "
+            "IMPORTANT: When the user asks to color, highlight, or style only certain features "
+            "(e.g. 'color dense areas red', 'highlight buildings near roads'), ALWAYS use "
+            "qgis_style_features_by_expression with a QGIS expression. NEVER color the entire layer "
+            "unless explicitly requested. Density can be approximated using nearest neighbor distance "
+            "or feature count within a buffer. "
+            "--- Geometry Rules --- "
+            "- Coordinates are NOT stored in attributes like osm_id or id. "
+            "- Always use geometry functions to get spatial info: "
+            "  * y(centroid($geometry)) returns latitude/Y coordinate "
+            "  * x(centroid($geometry)) returns longitude/X coordinate "
+            "- 'North' ALWAYS means higher Y values. "
+            "- For 'northmost features', use: y(centroid($geometry)) > max_y - tolerance "
+            "- Never guess spatial info from attribute fields. "
+            "--- Common Expressions --- "
+            "- Northmost buildings: y(centroid($geometry)) > aggregate('layer','max', y(centroid($geometry))) - 0.0005 "
+            "- Selected features: $id IN (get_feature_ids from selection) "
+            "- Nearest distance: minimum distance to features in another layer"
+        )
+        if include_context:
+            ctx = build_project_context()
+            return f"{base}\n\n--- Current QGIS context ---\n{ctx}\n--- End context ---"
+        return base
+
+    def _append_log(self, who: str, text: str):
+        safe = html.escape(text)
+        color = "#1565c0" if who == "user" else "#2e7d32"
+        if who == "Tool":
+            color = "#6a1b9a"
+        if who == "Error":
+            color = "#c62828"
+        self.log.append(f'<p><b style="color:{color}">{html.escape(who)}</b></p>')
+        self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
+
+    def _clear_chat(self):
+        self._messages.clear()
+        self.log.clear()
+
+    def _open_settings(self):
+        dlg = SettingsDialog(self)
+        dlg.exec()
+
+    def _on_send(self):
+        text = self.input.toPlainText().strip()
+        if not text:
+            return
+
+        url, api_key, model, include_ctx = self._read_config()
+        if not url:
+            QMessageBox.warning(
+                self,
+                self.tr("KewGIS AI Assistant"),
+                self.tr("Configure the API URL in Settings first."),
+            )
+            return
+
+        self.input.clear()
+        self._append_log("You", text)
+
+        undo_idx = len(self._messages)
+        self._messages.append({"role": "user", "content": text})
+
+        messages: list[dict] = [
+            {"role": "system", "content": self._system_prompt(include_ctx)}
+        ]
+        messages.extend(copy.deepcopy(self._messages[-_MAX_CONTEXT_MESSAGES:]))
+
+        self.send_btn.setEnabled(False)
+        try:
+            for _round in range(_MAX_TOOL_ROUNDS):
+                result = chat_completion(url, api_key, model, messages, tools=TOOLS)
+
+                messages.append(result.assistant_message)
+                self._messages.append(copy.deepcopy(result.assistant_message))
+
+                assistant_preview = result.assistant_message.get("content")
+                if isinstance(assistant_preview, str) and assistant_preview.strip():
+                    self._append_log("Assistant", assistant_preview.strip())
+
+                if not result.tool_calls:
+                    if not (
+                        isinstance(assistant_preview, str) and assistant_preview.strip()
+                    ):
+                        c = result.assistant_message.get("content")
+                        tail = c.strip() if isinstance(c, str) else ""
+                        self._append_log("Assistant", tail or self.tr("(no text)"))
+                    break
+
+                if (
+                    not isinstance(assistant_preview, str)
+                    or not assistant_preview.strip()
+                ):
+                    self._append_log("Assistant", self.tr("(calling tools…)"))
+
+                for tc in result.tool_calls:
+                    if not tc.name:
+                        body = json.dumps({"ok": False, "error": "missing tool name"})
+                    else:
+                        try:
+                            args = (
+                                json.loads(tc.arguments_json)
+                                if tc.arguments_json
+                                else {}
+                            )
+                            if not isinstance(args, dict):
+                                args = {}
+                        except json.JSONDecodeError:
+                            body = json.dumps(
+                                {"ok": False, "error": "invalid JSON in tool arguments"}
+                            )
+                        else:
+                            body = execute_tool(tc.name, args, self.iface)
+
+                    preview = body if len(body) <= 1200 else body[:1200] + "…"
+                    self._append_log("Tool", f"{tc.name}\n{preview}")
+
+                    safe_body = (
+                        body
+                        if len(body) <= _MAX_TOOL_PAYLOAD
+                        else body[:_MAX_TOOL_PAYLOAD] + "..."
+                    )
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": safe_body,
+                    }
+                    messages.append(tool_msg)
+                    self._messages.append(copy.deepcopy(tool_msg))
+            else:
+                raise AiClientError(
+                    self.tr("Stopped: too many tool rounds ({0}).").format(
+                        _MAX_TOOL_ROUNDS
+                    )
+                )
+
+        except AiClientError as e:
+            self._messages = self._messages[:undo_idx]
+            self._append_log("Error", str(e))
+        finally:
+            self.send_btn.setEnabled(True)
+
+
+============================================================
+FILE: context_builder.py
+============================================================
+from qgis.core import QgsMapLayer, QgsProject, QgsVectorLayer, QgsWkbTypes
+from qgis.utils import iface
+
+
+def _append_vector_layer_names(parts: list[str]) -> None:
+    if iface is None:
+        return
+    names: list[str] = []
+    for _lid, lyr in QgsProject.instance().mapLayers().items():
+        if lyr.type() == QgsMapLayer.VectorLayer and isinstance(lyr, QgsVectorLayer):
+            names.append(lyr.name())
+    if not names:
+        return
+    names.sort()
+    if len(names) > 40:
+        parts.append(
+            "Vector layers: " + ", ".join(names[:40]) + f" (and {len(names) - 40} more)"
+        )
+    else:
+        parts.append("Vector layers: " + ", ".join(names))
+
+
+def _summarize_layers(parts: list[str]) -> None:
+    project = QgsProject.instance()
+    layers = project.mapLayers().values()
+
+    if not layers:
+        parts.append("No layers loaded.")
+        return
+
+    active = iface.activeLayer() if iface else None
+
+    for layer in layers:
+        name = layer.name()
+        is_active = layer == active
+
+        # Layer type
+        if layer.type() == QgsMapLayer.VectorLayer:
+            geom_map = {
+                QgsWkbTypes.PointGeometry: "Point",
+                QgsWkbTypes.LineGeometry: "Line",
+                QgsWkbTypes.PolygonGeometry: "Polygon",
+            }
+            geom = geom_map.get(layer.geometryType(), "Unknown")
+            type_str = f"Vector - {geom}"
+
+            feature_count = layer.featureCount() if layer.isValid() else "?"
+            summary = f"{name} ({type_str}, {feature_count} features)"
+
+        elif layer.type() == QgsMapLayer.RasterLayer:
+            summary = f"{name} (Raster)"
+
+        else:
+            summary = f"{name} (Other)"
+
+        # Selection info
+        selected_count = 0
+        if isinstance(layer, QgsVectorLayer):
+            selected_count = layer.selectedFeatureCount()
+
+        flags = []
+        if is_active:
+            flags.append("ACTIVE")
+        if selected_count > 0:
+            flags.append(f"{selected_count} selected")
+
+        flag_str = f" [{' | '.join(flags)}]" if flags else ""
+
+        parts.append(f"Layer: {summary}{flag_str}")
+
+
+def build_project_context() -> str:
+    parts: list[str] = []
+    project = QgsProject.instance()
+    title = project.title()
+    parts.append(f"QGIS project title: {title or '(untitled)'}")
+
+    if iface is None:
+        return "\n".join(parts)
+
+    canvas = iface.mapCanvas()
+    if canvas is not None:
+        crs = canvas.mapSettings().destinationCrs()
+        auth = crs.authid() or "(no CRS)"
+        parts.append(f"Map CRS (canvas): {auth}")
+
+    _summarize_layers(parts)
+
+    layer = iface.activeLayer()
+    if layer is None:
+        parts.append("Active layer: none")
+        return "\n".join(parts)
+
+    if layer.type() == QgsMapLayer.VectorLayer:
+        geom_type = layer.geometryType()
+        if geom_type == QgsWkbTypes.PointGeometry:
+            geom_str = "Point"
+        elif geom_type == QgsWkbTypes.LineGeometry:
+            geom_str = "Line"
+        elif geom_type == QgsWkbTypes.PolygonGeometry:
+            geom_str = "Polygon"
+        else:
+            geom_str = "Unknown"
+        parts.append(f"Active layer: {layer.name()} (Vector - {geom_str})")
+
+        if isinstance(layer, QgsVectorLayer) and layer.isValid():
+            parts.append(f"Feature count: {layer.featureCount()}")
+            fields = [f.name() for f in layer.fields()]
+            if fields:
+                parts.append(f"Attribute fields: {', '.join(fields[:40])}")
+                if len(fields) > 40:
+                    parts.append(f"(and {len(fields) - 40} more fields)")
+    elif layer.type() == QgsMapLayer.RasterLayer:
+        parts.append(f"Active layer: {layer.name()} (Raster)")
+    elif layer.type() == QgsMapLayer.PluginLayer:
+        parts.append(f"Active layer: {layer.name()} (Plugin)")
+    else:
+        parts.append(f"Active layer: {layer.name()} (Unknown)")
+
+    return "\n".join(parts)
+
+
+============================================================
+FILE: metadata.txt
+============================================================
+[general]
+name=KewGIS AI Assistant
+description=Dockable panel to chat with an OpenAI-compatible LLM using your project context.
+about=Connects to any OpenAI-compatible HTTP API (OpenAI, local Ollama with OpenAI shim, etc.). Configure endpoint, model, and API key in Settings. Optionally includes the active layer and project title in each request. When the model supports OpenAI-style function calling, the assistant can create memory layers, add WKT features, and edit attributes via tools. API keys are stored in QGIS settings on this machine; use a dedicated key with low limits when possible.
+category=Plugins
+version=0.2.0
+qgisMinimumVersion=3.22
+qgisMaximumVersion=4.99
+icon=icons/icon.svg
+author=KewGIS
+email=
+tags=ai,assistant,llm,openai,gpt
+homepage=
+tracker=
+repository=
+
+
+============================================================
+FILE: plugin.py
+============================================================
+import os
+
+from typing import Optional
+
+from qgis.PyQt.QtCore import QObject, Qt
+from qgis.PyQt.QtGui import QIcon
+from qgis.PyQt.QtWidgets import QAction
+
+from .ai_dock import AiAssistantDock
+
+
+class KewGISAiAssistantPlugin(QObject):
+    def __init__(self, iface):
+        super().__init__()
+        self.iface = iface
+        self.dock: Optional[AiAssistantDock] = None
+        self.action: Optional[QAction] = None
+        self.plugin_dir = os.path.dirname(__file__)
+
+    def initGui(self):
+        icon_path = os.path.join(self.plugin_dir, "icons", "icon.svg")
+        icon = QIcon(icon_path) if os.path.isfile(icon_path) else QIcon()
+
+        self.action = QAction(
+            icon, self.tr("KewGIS AI Assistant"), self.iface.mainWindow()
+        )
+        self.action.setObjectName("KewGISAiAssistantAction")
+        self.action.setCheckable(True)
+        self.action.setToolTip(self.tr("Show or hide the AI assistant dock"))
+        self.action.triggered.connect(self._toggle_dock)
+
+        self.iface.addPluginToMenu(self.tr("&KewGIS AI"), self.action)
+
+        self.dock = AiAssistantDock(self.iface, self.iface.mainWindow())
+        self.dock.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
+        )
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+        self.dock.visibilityChanged.connect(self._dock_visibility_changed)
+        self.dock.hide()
+
+    def _dock_visibility_changed(self, visible: bool):
+        if self.action is not None:
+            self.action.blockSignals(True)
+            self.action.setChecked(visible)
+            self.action.blockSignals(False)
+
+    def _toggle_dock(self, checked: bool):
+        if self.dock is None:
+            return
+        if checked:
+            self.dock.show()
+            self.dock.raise_()
+        else:
+            self.dock.hide()
+
+    def unload(self):
+        if self.dock is not None:
+            self.dock.visibilityChanged.disconnect(self._dock_visibility_changed)
+            self.iface.removeDockWidget(self.dock)
+            self.dock.deleteLater()
+            self.dock = None
+
+        if self.action is not None:
+            self.iface.removePluginMenu(self.tr("&KewGIS AI"), self.action)
+            self.action.deleteLater()
+            self.action = None
+
+
+============================================================
+FILE: qgis_tools.py
+============================================================
+"""OpenAI-style tool definitions and QGIS-side execution (create layers, draw WKT, edit attributes)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Callable, Optional
+
+from qgis.core import (
+    Qgis,
+    QgsFeature,
+    QgsField,
+    QgsGeometry,
+    QgsMapLayer,
+    QgsProject,
+    QgsRuleBasedRenderer,
+    QgsSingleSymbolRenderer,
+    QgsSpatialIndex,
+    QgsSymbol,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtCore import QVariant
+from qgis.PyQt.QtGui import QColor
+
+# =====================================================================
+# State Tracking & Agents
+# =====================================================================
+
+
+class ActionTracker:
+    """Helper to track state for undo operations."""
+
+    def __init__(self):
+        self.history: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+        self._is_undoing = False
+
+    def push(self, revert_func: Any, *args: Any, **kwargs: Any) -> None:
+        if self._is_undoing:
+            return
+        self.history.append((revert_func, args, kwargs))
+
+    def pop_and_undo(self) -> tuple[bool, str]:
+        if not self.history:
+            return False, "Nothing to revert."
+        self._is_undoing = True
+        revert_func, args, kwargs = self.history.pop()
+        try:
+            revert_func(*args, **kwargs)
+            return True, "Last action successfully reverted."
+        except Exception as e:
+            return False, f"Revert failed: {str(e)}"
+        finally:
+            self._is_undoing = False
+
+
+_tracker = ActionTracker()
+
+MAX_STEPS = 8
+MAX_RETRIES = 2
+
+
+class WorkflowAgent:
+    def __init__(self, iface, url, api_key, model):
+        self.iface = iface
+        self.url = url
+        self.api_key = api_key
+        self.model = model
+
+    def plan(self, goal: str, context: str) -> list:
+        from .ai_client import chat_completion
+
+        system_prompt = (
+            "You are a GIS planner. Break the goal into steps using available tools. "
+            "Return JSON list of steps: [{tool, args, description}]"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Goal: {goal}\nContext: {context}"},
+        ]
+        result = chat_completion(self.url, self.api_key, self.model, messages)
+        try:
+            return json.loads(result.assistant_message.get("content", "[]"))
+        except Exception:
+            return []
+
+    def execute_step(self, step: dict) -> dict:
+        tool = step.get("tool")
+        args = step.get("args", {})
+        return json.loads(execute_tool(tool, args, self.iface))
+
+    def verify(self, goal: str, history: list) -> bool:
+        from .ai_client import chat_completion
+
+        system_prompt = (
+            "You are a GIS QA system. Answer ONLY true or false. "
+            "Did the steps achieve the goal?"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps({"goal": goal, "history": history})},
+        ]
+        result = chat_completion(self.url, self.api_key, self.model, messages)
+        return "true" in result.assistant_message.get("content", "false").lower()
+
+    def replan(self, goal: str, history: list) -> list:
+        from .ai_client import chat_completion
+
+        system_prompt = "Previous plan failed. Generate a corrected plan. Return JSON list of steps."
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps({"goal": goal, "history": history})},
+        ]
+        result = chat_completion(self.url, self.api_key, self.model, messages)
+        try:
+            return json.loads(result.assistant_message.get("content", "[]"))
+        except Exception:
+            return []
+
+    def run(self, goal: str, context: str) -> dict:
+        history = []
+        plan = self.plan(goal, context)
+        if not plan:
+            return {"ok": False, "error": "Planning failed"}
+
+        for attempt in range(MAX_RETRIES):
+            for step in plan[:MAX_STEPS]:
+                result = self.execute_step(step)
+                history.append({"step": step, "result": result})
+                if not result.get("ok", False):
+                    break
+            if self.verify(goal, history):
+                return {"ok": True, "steps": history}
+            plan = self.replan(goal, history)
+
+        return {"ok": False, "error": "Could not complete workflow", "history": history}
+
+
+# =====================================================================
+# Tool Registry
+# =====================================================================
+
+
+class ToolRegistry:
+    """Manages available AI tools and routes execution seamlessly."""
+
+    def __init__(self):
+        self.tools: list[dict[str, Any]] = []
+        self.handlers: dict[str, Callable] = {}
+
+    def register(self, name: str, description: str, parameters: dict) -> Callable:
+        """Decorator to register a function as an OpenAI-compatible tool."""
+
+        def decorator(func: Callable):
+            schema = {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": parameters,
+                },
+            }
+            self.tools.append(schema)
+            self.handlers[name] = func
+            return func
+
+        return decorator
+
+    def execute(self, name: str, args: dict[str, Any], iface) -> str:
+        """Executes a tool by name and safely handles exceptions."""
+        if name not in self.handlers:
+            return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
+
+        try:
+            result = self.handlers[name](iface, args)
+            return json.dumps(result, ensure_ascii=False)
+        except ValueError as e:
+            # ValueErrors represent expected usage errors (like missing layers)
+            return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+        except Exception as e:
+            # Broad catch to ensure QGIS never crashes from an AI request
+            return json.dumps(
+                {"ok": False, "error": f"Internal Tool Error: {str(e)}"},
+                ensure_ascii=False,
+            )
+
+
+registry = ToolRegistry()
+
+
+# =====================================================================
+# Core GIS Utilities & Helpers
+# =====================================================================
+
+_GEOM_URI = {
+    "point": "Point",
+    "line": "LineString",
+    "polygon": "Polygon",
+    "multipoint": "MultiPoint",
+    "multiline": "MultiLineString",
+    "multipolygon": "MultiPolygon",
+}
+
+_QVARIANT = {
+    "string": QVariant.String,
+    "integer": QVariant.Int,
+    "double": QVariant.Double,
+    "boolean": QVariant.Bool,
+}
+
+
+def _refresh_canvas(iface):
+    """Safely refreshes the map canvas."""
+    if iface is not None:
+        c = iface.mapCanvas()
+        if c is not None:
+            c.refresh()
+
+
+def _iface_canvas_crs_authid(iface) -> str:
+    if iface is None or iface.mapCanvas() is None:
+        return "EPSG:4326"
+    return iface.mapCanvas().mapSettings().destinationCrs().authid() or "EPSG:4326"
+
+
+def _require_layer(layer_name: str) -> QgsMapLayer:
+    """Finds a layer by name (case-insensitive) or raises a clean ValueError."""
+    if not layer_name:
+        raise ValueError("layer_name is required")
+    target = layer_name.lower().strip()
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.name().lower() == target:
+            return layer
+    raise ValueError(f"Layer not found: {layer_name!r}")
+
+
+def _require_vector_layer(layer_name: str) -> QgsVectorLayer:
+    """Finds a vector layer by name or raises a clean ValueError."""
+    layer = _require_layer(layer_name)
+    if layer.type() != QgsMapLayer.VectorLayer:
+        raise ValueError(f"Layer {layer_name!r} is not a vector layer")
+    return layer  # type: ignore
+
+
+# =====================================================================
+# Undo/Revert Implementations
+# =====================================================================
+
+
+def _revert_set_color(layer_name: str, prev_color: str) -> None:
+    try:
+        layer = _require_vector_layer(layer_name)
+        color = QColor(prev_color)
+        if color.isValid() and layer.renderer().symbol() is not None:
+            layer.renderer().symbol().setColor(color)
+            layer.triggerRepaint()
+    except ValueError:
+        pass
+
+
+def _revert_delete_features(layer_name: str, feature_ids: list[int]) -> None:
+    try:
+        layer = _require_vector_layer(layer_name)
+        provider = layer.dataProvider()
+        if provider.name() != "memory":
+            if layer.startEditing():
+                provider.deleteFeatures(feature_ids)
+                layer.commitChanges()
+        else:
+            provider.deleteFeatures(feature_ids)
+        layer.triggerRepaint()
+    except ValueError:
+        pass
+
+
+def _revert_renderer(layer_name: str, saved_renderer: Any) -> None:
+    try:
+        layer = _require_vector_layer(layer_name)
+        layer.setRenderer(saved_renderer)
+        layer.triggerRepaint()
+    except ValueError:
+        pass
+
+
+# =====================================================================
+# Tool Implementations
+# =====================================================================
+
+
+@registry.register(
+    name="qgis_create_memory_layer",
+    description=(
+        "Create a new temporary in-memory vector layer, add it to the project, "
+        "and optionally make it the active layer. Prefer this for new drawings "
+        "unless the user explicitly asked to modify an existing file-backed layer. "
+        "WKT you add later must use the same CRS as crs_authid."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Layer name shown in the legend.",
+            },
+            "geometry_type": {"type": "string", "enum": list(_GEOM_URI.keys())},
+            "crs_authid": {
+                "type": "string",
+                "description": "CRS auth id, e.g. EPSG:4326. If omitted, uses canvas CRS.",
+            },
+            "fields": {
+                "type": "array",
+                "description": "Optional non-geometry fields to create.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "type": {
+                            "type": "string",
+                            "enum": ["string", "integer", "double", "boolean"],
+                        },
+                    },
+                    "required": ["name", "type"],
+                },
+            },
+            "make_active": {
+                "type": "boolean",
+                "description": "If true, set this layer as active.",
+            },
+        },
+        "required": ["name", "geometry_type"],
+    },
+)
+def _tool_create_memory_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
+    name = str(args["name"]).strip()
+    gtype = str(args["geometry_type"]).lower().strip()
+    if gtype not in _GEOM_URI:
+        raise ValueError(f"Invalid geometry_type: {gtype}")
+
+    crs = (args.get("crs_authid") or "").strip() or _iface_canvas_crs_authid(iface)
+    uri = f"{_GEOM_URI[gtype]}?crs={crs}"
+
+    layer = QgsVectorLayer(uri, name, "memory")
+    if not layer.isValid():
+        raise ValueError(f"Could not create memory layer with URI {uri!r}")
+
+    if fields_spec := args.get("fields"):
+        qfields = [
+            QgsField(str(f["name"]), _QVARIANT[str(f["type"]).lower()])
+            for f in fields_spec
+        ]
+        layer.dataProvider().addAttributes(qfields)
+        layer.updateFields()
+
+    QgsProject.instance().addMapLayer(layer)
+
+    if args.get("make_active") and iface is not None:
+        iface.setActiveLayer(layer)
+
+    _refresh_canvas(iface)
+
+    return {
+        "ok": True,
+        "layer_name": layer.name(),
+        "crs_authid": crs,
+        "geometry_type": gtype,
+        "fields": [f.name() for f in layer.fields()],
+    }
+
+
+@registry.register(
+    name="qgis_add_wkt_features",
+    description="Add one or more features from WKT geometry strings to a vector layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "features": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "wkt": {"type": "string"},
+                        "attributes": {"type": "object", "additionalProperties": True},
+                    },
+                    "required": ["wkt"],
+                },
+            },
+        },
+        "required": ["layer_name", "features"],
+    },
+)
+def _tool_add_wkt_features(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    features_spec = args.get("features", [])
+    if not features_spec:
+        raise ValueError("features must be a non-empty array")
+
+    feats: list[QgsFeature] = []
+    for spec in features_spec:
+        wkt = str(spec["wkt"]).strip()
+        geom = QgsGeometry.fromWkt(wkt)
+        if geom.isNull() or geom.isEmpty():
+            raise ValueError(f"Invalid or empty WKT: {wkt[:200]}")
+
+        feat = QgsFeature(layer.fields())
+        feat.setGeometry(geom)
+
+        attrs = spec.get("attributes", {})
+        for key, val in attrs.items():
+            idx = layer.fields().indexFromName(str(key))
+            if idx < 0:
+                raise ValueError(f"Unknown field {key!r} on layer {layer.name()!r}")
+            feat.setAttribute(idx, val)
+        feats.append(feat)
+
+    provider = layer.dataProvider()
+    is_memory = provider.name() == "memory"
+
+    if is_memory:
+        if not provider.addFeatures(feats):
+            raise ValueError("addFeatures failed on memory layer")
+    else:
+        if not layer.isEditable() and not layer.startEditing():
+            raise ValueError("Could not start editing on layer")
+
+        for feat in feats:
+            if not layer.addFeature(feat):
+                layer.rollBack()
+                raise ValueError(
+                    "addFeature rejected (geometry/type mismatch or read-only?)"
+                )
+
+        if not layer.commitChanges():
+            err = layer.commitError() or "commitChanges failed"
+            layer.rollBack()
+            raise ValueError(err)
+
+    layer.updateExtents()
+    layer.triggerRepaint()
+    _refresh_canvas(iface)
+
+    added_ids = [f.id() for f in feats]
+    _tracker.push(_revert_delete_features, layer.name(), added_ids)
+
+    return {"ok": True, "added": len(feats), "feature_ids": added_ids}
+
+
+@registry.register(
+    name="qgis_update_feature_attributes",
+    description="Update attribute values on an existing feature by its feature id (FID).",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "feature_id": {"type": "integer"},
+            "attributes": {"type": "object", "additionalProperties": True},
+        },
+        "required": ["layer_name", "feature_id", "attributes"],
+    },
+)
+def _tool_update_feature_attributes(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    fid = int(args["feature_id"])
+    attrs = args.get("attributes", {})
+
+    if not attrs:
+        raise ValueError("attributes must be a non-empty object")
+
+    if not layer.startEditing():
+        raise ValueError("Could not start editing layer")
+
+    for key, val in attrs.items():
+        idx = layer.fields().indexFromName(str(key))
+        if idx < 0:
+            layer.rollBack()
+            raise ValueError(f"Unknown field {key!r}")
+        if not layer.changeAttributeValue(fid, idx, val):
+            layer.rollBack()
+            raise ValueError(
+                f"changeAttributeValue failed for FID {fid}, field {key!r}"
+            )
+
+    if not layer.commitChanges():
+        err = layer.commitError() or "commit failed"
+        layer.rollBack()
+        raise ValueError(err)
+
+    layer.triggerRepaint()
+    _refresh_canvas(iface)
+
+    return {
+        "ok": True,
+        "layer_name": layer.name(),
+        "feature_id": fid,
+        "updated_fields": list(attrs.keys()),
+    }
+
+
+@registry.register(
+    name="qgis_set_vector_layer_color",
+    description="Change the default rendering color of an entire vector layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "color": {
+                "type": "string",
+                "description": "Color name or Hex code (e.g. '#FFFF00').",
+            },
+        },
+        "required": ["layer_name", "color"],
+    },
+)
+def _tool_set_layer_color(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    color = QColor(str(args["color"]))
+
+    if not color.isValid():
+        raise ValueError(f"Invalid color name or hex code: {args['color']!r}")
+
+    prev_color = "#000000"
+    symbol = layer.renderer().symbol()
+    if symbol is not None:
+        prev_color = symbol.color().name()
+
+    new_symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+    if new_symbol is None:
+        raise ValueError("Could not generate a default symbol for this layer.")
+
+    new_symbol.setColor(color)
+    layer.setRenderer(QgsSingleSymbolRenderer(new_symbol))
+    layer.triggerRepaint()
+
+    _tracker.push(_revert_set_color, layer.name(), prev_color)
+    _refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": layer.name(), "color": color.name()}
+
+
+@registry.register(
+    name="qgis_set_active_layer",
+    description="Set the active layer by its legend name (first match wins).",
+    parameters={
+        "type": "object",
+        "properties": {"layer_name": {"type": "string"}},
+        "required": ["layer_name"],
+    },
+)
+def _tool_set_active_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
+    if iface is None:
+        raise ValueError("iface not available")
+    layer = _require_layer(args["layer_name"])
+    iface.setActiveLayer(layer)
+    return {"ok": True, "active_layer": layer.name()}
+
+
+@registry.register(
+    name="qgis_refresh_map",
+    description="Redraw the map canvas after geometry or style changes.",
+    parameters={"type": "object", "properties": {}},
+)
+def _tool_refresh_map(iface, _args: dict[str, Any]) -> dict[str, Any]:
+    _refresh_canvas(iface)
+    return {"ok": True}
+
+
+@registry.register(
+    name="qgis_revert_last_action",
+    description="Revert the last GIS action performed by the AI assistant.",
+    parameters={"type": "object", "properties": {}},
+)
+def _tool_revert_last_action(iface, _args: dict[str, Any]) -> dict[str, Any]:
+    success, message = _tracker.pop_and_undo()
+    if success:
+        _refresh_canvas(iface)
+    return {"ok": success, "message": message}
+
+
+@registry.register(
+    name="qgis_get_features",
+    description="Get features (attributes and WKT geometry) from a layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "limit": {"type": "integer"},
+            "offset": {"type": "integer"},
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_get_features(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    limit = int(args.get("limit", 100))
+    offset = int(args.get("offset", 0))
+
+    feats = []
+    for i, f in enumerate(layer.getFeatures()):
+        if i < offset:
+            continue
+        if len(feats) >= limit:
+            break
+        geom = f.geometry()
+        centroid_wkt = geom.centroid().asWkt() if geom and f.hasGeometry() else None
+        feats.append(
+            {
+                "id": f.id(),
+                "attributes": list(f.attributes()),
+                "centroid": centroid_wkt,
+            }
+        )
+
+    return {
+        "ok": True,
+        "features": feats,
+        "total": layer.featureCount(),
+        "offset": offset,
+        "limit": limit,
+    }
+
+
+@registry.register(
+    name="qgis_select_by_distance",
+    description="Select features in a layer that are within a certain distance from features in a target layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "target_layer": {"type": "string"},
+            "distance": {"type": "number"},
+        },
+        "required": ["layer_name", "target_layer", "distance"],
+    },
+)
+def _tool_select_by_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    target = _require_vector_layer(args["target_layer"])
+    distance = float(args.get("distance", 50.0))
+
+    index = QgsSpatialIndex(target.getFeatures())
+    selected_ids = []
+
+    for feat in layer.getFeatures():
+        geom = feat.geometry()
+        nearest_ids = index.nearestNeighbor(geom.boundingBox().center(), 5)
+        for nid in nearest_ids:
+            target_feat = target.getFeature(nid)
+            if (
+                target_feat.isValid()
+                and geom.distance(target_feat.geometry()) <= distance
+            ):
+                selected_ids.append(feat.id())
+                break
+
+    layer.selectByIds(selected_ids)
+    _refresh_canvas(iface)
+
+    return {"ok": True, "selected": len(selected_ids)}
+
+
+@registry.register(
+    name="qgis_highlight_features_by_proximity",
+    description="Highlight features near other specific features using a rule-based style.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "target_layers": {"type": ["string", "array"], "items": {"type": "string"}},
+            "reference_layers": {
+                "type": ["string", "array"],
+                "items": {"type": "string"},
+            },
+            "distance": {"type": "number"},
+            "highlight_color": {"type": "string"},
+        },
+        "required": ["target_layers", "reference_layers"],
+    },
+)
+def _tool_highlight_features_by_proximity(
+    iface, args: dict[str, Any]
+) -> dict[str, Any]:
+    t_input = args.get("target_layers", [])
+    r_input = args.get("reference_layers", [])
+    distance = float(args.get("distance", 50.0))
+    color = str(args.get("highlight_color", "#ff0000"))
+
+    if isinstance(t_input, str):
+        t_input = [t_input]
+    if isinstance(r_input, str):
+        r_input = [r_input]
+
+    t_layers = [_require_vector_layer(n) for n in t_input]
+    r_layers = [_require_vector_layer(n) for n in r_input]
+
+    ref_indices = [(rl, QgsSpatialIndex(rl.getFeatures())) for rl in r_layers]
+    total_highlighted = 0
+
+    for t_layer in t_layers:
+        near_ids = []
+        for feat in t_layer.getFeatures():
+            for r_layer, index in ref_indices:
+                same_layer = t_layer.id() == r_layer.id()
+                neighbors = index.nearestNeighbor(
+                    feat.geometry(), 2 if same_layer else 1, maxDistance=distance
+                )
+                if any(n != feat.id() or not same_layer for n in neighbors):
+                    near_ids.append(feat.id())
+                    break
+
+        if near_ids:
+            total_highlighted += len(near_ids)
+            saved_renderer = t_layer.renderer().clone()
+            _tracker.push(_revert_renderer, t_layer.name(), saved_renderer)
+
+            filter_str = "$id IN (" + ",".join(str(i) for i in near_ids) + ")"
+            root_rule = QgsRuleBasedRenderer.Rule(None)
+
+            sym_high = QgsSymbol.defaultSymbol(t_layer.geometryType())
+            sym_high.setColor(QColor(color))
+            root_rule.appendChild(
+                QgsRuleBasedRenderer.Rule(sym_high, label="Near", filterExp=filter_str)
+            )
+
+            sym_def = QgsSymbol.defaultSymbol(t_layer.geometryType())
+            root_rule.appendChild(
+                QgsRuleBasedRenderer.Rule(sym_def, label="Others", filterExp="ELSE")
+            )
+
+            t_layer.setRenderer(QgsRuleBasedRenderer(root_rule))
+            t_layer.triggerRepaint()
+
+    _refresh_canvas(iface)
+    return {"ok": True, "count": total_highlighted}
+
+
+@registry.register(
+    name="qgis_buffer_layer",
+    description="Create a buffer around features in a layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "distance": {"type": "number"},
+            "output_name": {"type": "string"},
+        },
+        "required": ["layer_name", "distance"],
+    },
+)
+def _tool_buffer_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    distance = float(args.get("distance", 10.0))
+    output_name = str(args.get("output_name", "buffer"))
+
+    buffer_layer = QgsVectorLayer(
+        "Polygon?crs=" + layer.crs().authid(), output_name, "memory"
+    )
+    prov = buffer_layer.dataProvider()
+    prov.addAttributes(list(layer.fields()))
+    buffer_layer.updateFields()
+
+    feats = []
+    for f in layer.getFeatures():
+        new_feat = QgsFeature(f)
+        new_feat.setGeometry(f.geometry().buffer(distance, 8))
+        feats.append(new_feat)
+
+    prov.addFeatures(feats)
+    QgsProject.instance().addMapLayer(buffer_layer)
+    _refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": output_name}
+
+
+@registry.register(
+    name="qgis_intersection",
+    description="Create an intersection of two layers.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_a": {"type": "string"},
+            "layer_b": {"type": "string"},
+            "output_name": {"type": "string"},
+        },
+        "required": ["layer_a", "layer_b"],
+    },
+)
+def _tool_intersection(iface, args: dict[str, Any]) -> dict[str, Any]:
+    la = _require_vector_layer(args["layer_a"])
+    lb = _require_vector_layer(args["layer_b"])
+    output_name = str(args.get("output_name", "intersection"))
+
+    out_layer = QgsVectorLayer(
+        "Polygon?crs=" + la.crs().authid(), output_name, "memory"
+    )
+    prov = out_layer.dataProvider()
+
+    feats = []
+    for fa in la.getFeatures():
+        for fb in lb.getFeatures():
+            if fa.geometry().intersects(fb.geometry()):
+                geom = fa.geometry().intersection(fb.geometry())
+                if not geom.isEmpty() and not geom.isNull():
+                    f = QgsFeature(fa)
+                    f.setGeometry(geom)
+                    feats.append(f)
+
+    prov.addFeatures(feats)
+    QgsProject.instance().addMapLayer(out_layer)
+    _refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": output_name, "features": len(feats)}
+
+
+@registry.register(
+    name="qgis_add_field_and_calculate",
+    description="Add a new field and calculate its value using an expression.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "field_name": {"type": "string"},
+            "expression": {"type": "string"},
+        },
+        "required": ["layer_name", "field_name", "expression"],
+    },
+)
+def _tool_add_field_and_calculate(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    field_name = str(args["field_name"])
+    expression = str(args["expression"])
+
+    if not layer.startEditing():
+        raise ValueError("Could not start editing layer")
+
+    layer.dataProvider().addAttributes([QgsField(field_name, QVariant.Double)])
+    layer.updateFields()
+    idx = layer.fields().indexFromName(field_name)
+
+    for f in layer.getFeatures():
+        try:
+            value = f.evaluate(expression) if hasattr(f, "evaluate") else None
+            layer.changeAttributeValue(f.id(), idx, value if value is not None else 0.0)
+        except Exception:
+            layer.changeAttributeValue(f.id(), idx, 0.0)
+
+    layer.commitChanges()
+    layer.triggerRepaint()
+    _refresh_canvas(iface)
+
+    return {"ok": True, "field_name": field_name}
+
+
+@registry.register(
+    name="qgis_nearest_join",
+    description="Join distance to the nearest feature from a target layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "source_layer": {"type": "string"},
+            "target_layer": {"type": "string"},
+            "field_name": {"type": "string"},
+        },
+        "required": ["source_layer", "target_layer"],
+    },
+)
+def _tool_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
+    src = _require_vector_layer(args["source_layer"])
+    tgt = _require_vector_layer(args["target_layer"])
+    field_name = str(args.get("field_name", "nearest_dist"))
+
+    index = QgsSpatialIndex(tgt.getFeatures())
+
+    if not src.startEditing():
+        raise ValueError("Could not start editing source layer")
+
+    src.dataProvider().addAttributes([QgsField(field_name, QVariant.Double)])
+    src.updateFields()
+    idx = src.fields().indexFromName(field_name)
+
+    for f in src.getFeatures():
+        pt = f.geometry().asPoint()
+        if pt:
+            nearest_id = index.nearestNeighbor(pt, 1)[0]
+            nearest_feat = tgt.getFeature(nearest_id)
+            if nearest_feat.isValid():
+                dist = f.geometry().distance(nearest_feat.geometry())
+                src.changeAttributeValue(f.id(), idx, dist)
+
+    src.commitChanges()
+    src.triggerRepaint()
+    _refresh_canvas(iface)
+
+    return {"ok": True, "field_name": field_name}
+
+
+@registry.register(
+    name="qgis_safe_nearest_join",
+    description="Join distance to the nearest feature from a target layer, safe version.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "source_layer": {"type": "string"},
+            "target_layer": {"type": "string"},
+            "field_name": {"type": "string"},
+        },
+        "required": ["source_layer", "target_layer"],
+    },
+)
+def _tool_safe_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
+    src = _require_vector_layer(args["source_layer"])
+    tgt = _require_vector_layer(args["target_layer"])
+    field_name = str(args.get("field_name", "nearest_dist"))
+
+    index = QgsSpatialIndex(tgt.getFeatures())
+
+    if not src.startEditing():
+        raise ValueError("Could not start editing source layer")
+
+    src.dataProvider().addAttributes([QgsField(field_name, QVariant.Double)])
+    src.updateFields()
+    idx = src.fields().indexFromName(field_name)
+
+    for f in src.getFeatures():
+        geom = f.geometry()
+        if geom.type() != 0:
+            geom = geom.centroid()
+
+        pt = geom.asPoint()
+        if pt:
+            nearest_id = index.nearestNeighbor(pt, 1)[0]
+            nearest_feat = tgt.getFeature(nearest_id)
+            if nearest_feat.isValid():
+                dist = f.geometry().distance(nearest_feat.geometry())
+                src.changeAttributeValue(f.id(), idx, dist)
+
+    src.commitChanges()
+    src.triggerRepaint()
+    _refresh_canvas(iface)
+
+    return {"ok": True, "field_name": field_name}
+
+
+@registry.register(
+    name="qgis_color_by_expression",
+    description="Categorize style of a layer by an expression.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "expression": {"type": "string"},
+            "color_above": {"type": "string"},
+            "color_below": {"type": "string"},
+        },
+        "required": ["layer_name", "expression"],
+    },
+)
+def _tool_color_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import QgsCategorizedSymbolRenderer, QgsRendererCategory
+
+    layer = _require_vector_layer(args["layer_name"])
+    expression = str(args["expression"])
+
+    sym_above = QgsSymbol.defaultSymbol(layer.geometryType())
+    sym_above.setColor(QColor(str(args.get("color_above", "#ff0000"))))
+
+    sym_below = QgsSymbol.defaultSymbol(layer.geometryType())
+    sym_below.setColor(QColor(str(args.get("color_below", "#0000ff"))))
+
+    cat_above = QgsRendererCategory(1, sym_above, "Above threshold")
+    cat_below = QgsRendererCategory(0, sym_below, "Below threshold")
+
+    layer.setRenderer(QgsCategorizedSymbolRenderer(expression, [cat_above, cat_below]))
+    layer.triggerRepaint()
+    _refresh_canvas(iface)
+
+    return {"ok": True}
+
+
+@registry.register(
+    name="qgis_style_features_by_expression",
+    description="Apply a color to features matching an expression using rule-based rendering.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "expression": {"type": "string"},
+            "color": {"type": "string"},
+        },
+        "required": ["layer_name", "expression", "color"],
+    },
+)
+def _tool_style_features_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    expression = str(args["expression"])
+    color = str(args.get("color", "#ff0000"))
+
+    current_sym = (
+        layer.renderer().symbol()
+        if layer.renderer()
+        else QgsSymbol.defaultSymbol(layer.geometryType())
+    )
+
+    sym_matched = current_sym.clone()
+    sym_matched.setColor(QColor(color))
+    sym_default = current_sym.clone()
+
+    renderer = layer.renderer()
+
+    if isinstance(renderer, QgsRuleBasedRenderer):
+        root = renderer.rootRule().clone()
+        for child in list(root.children()):
+            root.removeChild(child)
+    else:
+        root = QgsRuleBasedRenderer.Rule(None)
+
+    matched_rule = QgsRuleBasedRenderer.Rule(sym_matched)
+    matched_rule.setFilterExpression(expression)
+    matched_rule.setLabel("Matched")
+    root.appendChild(matched_rule)
+
+    else_rule = QgsRuleBasedRenderer.Rule(sym_default)
+    else_rule.setFilterExpression("")
+    else_rule.setLabel("Other")
+    root.appendChild(else_rule)
+
+    layer.setRenderer(QgsRuleBasedRenderer(root))
+    layer.triggerRepaint()
+
+    count = sum(
+        1
+        for f in layer.getFeatures()
+        if (hasattr(f, "evaluate") and f.evaluate(expression))
+    )
+    _refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": layer.name(), "color": color, "matched": count}
+
+
+@registry.register(
+    name="qgis_extract_by_expression",
+    description="Extract features matching an expression into a new memory layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "expression": {"type": "string"},
+            "output_name": {"type": "string"},
+        },
+        "required": ["layer_name", "expression"],
+    },
+)
+def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
+    import processing
+
+    layer = _require_vector_layer(args["layer_name"])
+    output_name = str(args.get("output_name", "extracted"))
+
+    result = processing.run(
+        "native:extractbyexpression",
+        {
+            "INPUT": layer,
+            "EXPRESSION": str(args["expression"]),
+            "OUTPUT": "memory:" + output_name,
+        },
+    )
+
+    out_layer = result["OUTPUT"]
+    out_layer.setName(output_name)
+    QgsProject.instance().addMapLayer(out_layer)
+    _refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": output_name, "count": out_layer.featureCount()}
+
+
+@registry.register(
+    name="qgis_run_processing",
+    description="Run a native QGIS processing algorithm.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "algorithm_id": {"type": "string"},
+            "params": {"type": "object"},
+        },
+        "required": ["algorithm_id", "params"],
+    },
+)
+def _tool_run_processing(iface, args: dict[str, Any]) -> dict[str, Any]:
+    import processing
+
+    algorithm_id = str(args.get("algorithm_id", ""))
+    if not algorithm_id:
+        raise ValueError("algorithm_id is required")
+
+    result = processing.run(algorithm_id, args.get("params", {}))
+    _refresh_canvas(iface)
+    return {"ok": True, "result": str(result)[:500]}
+
+
+@registry.register(
+    name="qgis_apply_rule_based_style",
+    description="Apply a custom rule-based style to a layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "rules": {"type": "array", "items": {"type": "object"}},
+        },
+        "required": ["layer_name", "rules"],
+    },
+)
+def _tool_apply_rule_based_style(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    root_rule = QgsRuleBasedRenderer.Rule(None)
+
+    for r in args.get("rules", []):
+        symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+        if "color" in r:
+            symbol.setColor(QColor(r["color"]))
+
+        rule = QgsRuleBasedRenderer.Rule(symbol)
+
+        # Backwards compatible check for filter_exp
+        expr = r.get("filter_exp", r.get("expression", ""))
+        if expr != "ELSE":
+            rule.setFilterExpression(expr)
+
+        root_rule.appendChild(rule)
+
+    layer.setRenderer(QgsRuleBasedRenderer(root_rule))
+    layer.triggerRepaint()
+    _refresh_canvas(iface)
+
+    return {"ok": True}
+
+
+@registry.register(
+    name="qgis_layer_stats",
+    description="Get minimum, maximum, and average stats for a numeric field in a layer.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "field_name": {"type": "string"},
+        },
+        "required": ["layer_name", "field_name"],
+    },
+)
+def _tool_layer_stats(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    field_name = str(args["field_name"])
+
+    values = []
+    for f in layer.getFeatures():
+        val = f.attribute(field_name)
+        if val is not None:
+            try:
+                values.append(float(val))
+            except (ValueError, TypeError):
+                pass
+
+    if not values:
+        raise ValueError(f"No numeric values in field: {field_name}")
+
+    return {
+        "ok": True,
+        "layer_name": layer.name(),
+        "field_name": field_name,
+        "min": min(values),
+        "max": max(values),
+        "avg": sum(values) / len(values),
+        "count": len(values),
+    }
+
+
+@registry.register(
+    name="qgis_delete_layer",
+    description="Delete a layer by name from the project.",
+    parameters={
+        "type": "object",
+        "properties": {"layer_name": {"type": "string"}},
+        "required": ["layer_name"],
+    },
+)
+def _tool_delete_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_layer(args["layer_name"])
+    layer_name = layer.name()
+
+    QgsProject.instance().removeMapLayer(layer.id())
+    _refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": layer_name}
+
+
+@registry.register(
+    name="qgis_select_by_expression",
+    description="Select features in a layer using a QGIS expression filter.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "expression": {"type": "string"},
+        },
+        "required": ["layer_name", "expression"],
+    },
+)
+def _tool_select_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_vector_layer(args["layer_name"])
+    layer.selectByExpression(str(args["expression"]))
+    _refresh_canvas(iface)
+
+    return {
+        "ok": True,
+        "layer_name": layer.name(),
+        "selected": layer.selectedFeatureCount(),
+    }
+
+
+@registry.register(
+    name="qgis_plan_and_execute",
+    description="Creates a workflow plan to achieve a goal and executes it automatically.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "goal": {"type": "string"},
+            "context": {"type": "string"},
+        },
+        "required": ["goal", "context"],
+    },
+)
+def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
+    goal = str(args.get("goal", ""))
+    context = str(args.get("context", ""))
+
+    if not goal:
+        raise ValueError("goal is required")
+
+    from .ai_dock import AI_DOCK_INSTANCE
+
+    if AI_DOCK_INSTANCE is None:
+        raise ValueError("AI dock not initialized")
+
+    url = getattr(AI_DOCK_INSTANCE, "url", "")
+    api_key = getattr(AI_DOCK_INSTANCE, "api_key", "")
+    model = getattr(AI_DOCK_INSTANCE, "model", "gpt-4o")
+
+    agent = WorkflowAgent(iface, url, api_key, model)
+    return agent.run(goal, context)
+
+
+# =====================================================================
+# API Export
+# =====================================================================
+
+TOOLS = registry.tools
+
+
+def execute_tool(name: str, arguments: dict[str, Any], iface) -> str:
+    """Run a tool by name; returns JSON string for the model (role=tool)."""
+    return registry.execute(name, arguments, iface)
+
+
+============================================================
+FILE: settings_dialog.py
+============================================================
+from qgis.core import QgsSettings
+from qgis.PyQt.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QLineEdit,
+    QMessageBox,
+    QVBoxLayout,
+)
+
+SETTINGS_GROUP = "kewgis_ai_assistant"
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(self.tr("KewGIS AI Assistant — Settings"))
+        self._settings = QgsSettings()
+
+        self.endpoint_edit = QLineEdit()
+        self.endpoint_edit.setPlaceholderText("https://api.openai.com/v1/chat/completions")
+
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText(self.tr("API key (optional for some local servers)"))
+
+        self.model_edit = QLineEdit()
+        self.model_edit.setPlaceholderText("gpt-4o-mini")
+
+        self.context_check = QCheckBox(self.tr("Include project / active layer context in requests"))
+        self.context_check.setToolTip(
+            self.tr("Sends project title, map CRS, and active layer summary with each message.")
+        )
+
+        form = QFormLayout()
+        form.addRow(self.tr("Chat completions URL:"), self.endpoint_edit)
+        form.addRow(self.tr("API key:"), self.key_edit)
+        form.addRow(self.tr("Model:"), self.model_edit)
+        form.addRow(self.context_check)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+        self._load()
+
+    def _load(self):
+        self._settings.beginGroup(SETTINGS_GROUP)
+        self.endpoint_edit.setText(
+            self._settings.value(
+                "api_endpoint",
+                "https://api.openai.com/v1/chat/completions",
+                str,
+            )
+        )
+        self.key_edit.setText(self._settings.value("api_key", "", str))
+        self.model_edit.setText(self._settings.value("model", "gpt-4o-mini", str))
+        self.context_check.setChecked(
+            self._settings.value("include_context", True, type=bool)
+        )
+        self._settings.endGroup()
+
+    def _on_accept(self):
+        url = self.endpoint_edit.text().strip()
+        if not url:
+            QMessageBox.warning(self, self.tr("Settings"), self.tr("Please enter an API URL."))
+            return
+        self._settings.beginGroup(SETTINGS_GROUP)
+        self._settings.setValue("api_endpoint", url)
+        self._settings.setValue("api_key", self.key_edit.text())
+        self._settings.setValue("model", self.model_edit.text().strip() or "gpt-4o-mini")
+        self._settings.setValue("include_context", self.context_check.isChecked())
+        self._settings.endGroup()
+        self.accept()
