@@ -43,6 +43,7 @@ def chat_completion(
     messages: list[dict[str, Any]],
     tools: Optional[list[dict[str, Any]]] = None,
     timeout: int = 120,
+    provider: str = "OpenAI",
 ) -> ChatResult:
     payload: dict[str, Any] = {
         "model": model,

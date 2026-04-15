@@ -20,10 +20,16 @@ from qgis.core import (
     QgsMapLayer,
     QgsProject,
     QgsRuleBasedRenderer,
+    QgsSettings,
     QgsSingleSymbolRenderer,
     QgsSpatialIndex,
     QgsSymbol,
     QgsVectorLayer,
+    QgsWkbTypes,
+    QgsExpression,
+    QgsExpressionContext,
+    QgsExpressionContextUtils,
+    QgsFeatureRequest,
 )
 from qgis.PyQt.QtCore import QVariant
 from qgis.PyQt.QtGui import QColor
@@ -184,8 +190,13 @@ class ToolRegistry:
             return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
         except Exception as e:
             # Broad catch to ensure QGIS never crashes from an AI request
+            tb = traceback.format_exc()
             return json.dumps(
-                {"ok": False, "error": f"Internal Tool Error: {str(e)}"},
+                {
+                    "ok": False,
+                    "error": f"Internal Tool Error: {str(e)}",
+                    "traceback": tb,
+                },
                 ensure_ascii=False,
             )
 
@@ -263,16 +274,39 @@ def _revert_set_color(layer_name: str, prev_color: str) -> None:
         pass
 
 
-def _revert_delete_features(layer_name: str, feature_ids: list[int]) -> None:
+def _revert_add_features(
+    layer_name: str, feature_data: list[dict[str, Any]]
+) -> None:
+    """Re-add serialised features to a layer (true undo for add-WKT)."""
     try:
         layer = _require_vector_layer(layer_name)
-        provider = layer.dataProvider()
-        if provider.name() != "memory":
-            if layer.startEditing():
-                provider.deleteFeatures(feature_ids)
-                layer.commitChanges()
-        else:
-            provider.deleteFeatures(feature_ids)
+        feats: list[QgsFeature] = []
+        for fd in feature_data:
+            feat = QgsFeature(layer.fields())
+            feat.setGeometry(QgsGeometry.fromWkt(fd["wkt"]))
+            for fname, fval in fd.get("attributes", {}).items():
+                idx = layer.fields().indexFromName(fname)
+                if idx >= 0:
+                    feat.setAttribute(idx, fval)
+            feats.append(feat)
+
+        if layer.startEditing():
+            for feat in feats:
+                layer.addFeature(feat)
+            layer.commitChanges()
+        layer.updateExtents()
+        layer.triggerRepaint()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _revert_delete_features(layer_name: str, feature_ids: list[int]) -> None:
+    """Delete features by ID (used to undo an *import* of external features)."""
+    try:
+        layer = _require_vector_layer(layer_name)
+        if layer.startEditing():
+            layer.deleteFeatures(feature_ids)
+            layer.commitChanges()
         layer.triggerRepaint()
     except ValueError:
         pass
@@ -409,11 +443,21 @@ def _tool_add_wkt_features(iface, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("features must be a non-empty array")
 
     feats: list[QgsFeature] = []
+    undo_data: list[dict[str, Any]] = []  # serialised for true undo
     for spec in features_spec:
         wkt = str(spec["wkt"]).strip()
         geom = QgsGeometry.fromWkt(wkt)
         if geom.isNull() or geom.isEmpty():
             raise ValueError(f"Invalid or empty WKT: {wkt[:200]}")
+
+        # ── Geometry type validation ──────────────────────────────────
+        geom_category = QgsWkbTypes.geometryType(geom.wkbType())
+        if geom_category != layer.geometryType():
+            expected = QgsWkbTypes.geometryDisplayString(layer.geometryType())
+            got = QgsWkbTypes.geometryDisplayString(geom_category)
+            raise ValueError(
+                f"Geometry type mismatch: layer expects {expected}, WKT is {got}"
+            )
 
         feat = QgsFeature(layer.fields())
         feat.setGeometry(geom)
@@ -425,35 +469,31 @@ def _tool_add_wkt_features(iface, args: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Unknown field {key!r} on layer {layer.name()!r}")
             feat.setAttribute(idx, val)
         feats.append(feat)
+        undo_data.append({"wkt": wkt, "attributes": dict(attrs)})
 
-    provider = layer.dataProvider()
-    is_memory = provider.name() == "memory"
+    # ── Unified editing API (works for both memory and file layers) ───
+    if not layer.isEditable() and not layer.startEditing():
+        raise ValueError("Could not start editing on layer")
 
-    if is_memory:
-        if not provider.addFeatures(feats):
-            raise ValueError("addFeatures failed on memory layer")
-    else:
-        if not layer.isEditable() and not layer.startEditing():
-            raise ValueError("Could not start editing on layer")
-
-        for feat in feats:
-            if not layer.addFeature(feat):
-                layer.rollBack()
-                raise ValueError(
-                    "addFeature rejected (geometry/type mismatch or read-only?)"
-                )
-
-        if not layer.commitChanges():
-            err = layer.commitError() or "commitChanges failed"
+    for feat in feats:
+        if not layer.addFeature(feat):
             layer.rollBack()
-            raise ValueError(err)
+            raise ValueError(
+                "addFeature rejected (geometry/type mismatch or read-only?)"
+            )
+
+    if not layer.commitChanges():
+        err = layer.commitError() or "commitChanges failed"
+        layer.rollBack()
+        raise ValueError(err)
 
     layer.updateExtents()
     layer.triggerRepaint()
     _refresh_canvas(iface)
 
     added_ids = [f.id() for f in feats]
-    _tracker.push(_revert_delete_features, layer.name(), added_ids)
+    # Push a TRUE undo: re-add the same features if user undoes
+    _tracker.push(_revert_add_features, layer.name(), undo_data)
 
     return {"ok": True, "added": len(feats), "feature_ids": added_ids}
 
@@ -531,10 +571,9 @@ def _tool_set_layer_color(iface, args: dict[str, Any]) -> dict[str, Any]:
     if not color.isValid():
         raise ValueError(f"Invalid color name or hex code: {args['color']!r}")
 
-    prev_color = "#000000"
-    symbol = layer.renderer().symbol()
-    if symbol is not None:
-        prev_color = symbol.color().name()
+    # Store the FULL renderer so complex styles (rule-based, graduated, etc.)
+    # survive an undo rather than just a single colour hex.
+    prev_renderer = layer.renderer().clone()
 
     new_symbol = QgsSymbol.defaultSymbol(layer.geometryType())
     if new_symbol is None:
@@ -544,7 +583,7 @@ def _tool_set_layer_color(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer.setRenderer(QgsSingleSymbolRenderer(new_symbol))
     layer.triggerRepaint()
 
-    _tracker.push(_revert_set_color, layer.name(), prev_color)
+    _tracker.push(_revert_renderer, layer.name(), prev_renderer)
     _refresh_canvas(iface)
 
     return {"ok": True, "layer_name": layer.name(), "color": color.name()}
@@ -589,42 +628,308 @@ def _tool_revert_last_action(iface, _args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": success, "message": message}
 
 
+from qgis.core import (  # these are already imported; shown for clarity
+    QgsMapLayer,
+    QgsVectorLayer,
+    QgsWkbTypes,
+)
+
+
+# ── NEW: qgis_list_layers ────────────────────────────────────────────
+
+
 @registry.register(
-    name="qgis_get_features",
-    description="Get features (attributes and WKT geometry) from a layer.",
+    name="qgis_list_layers",
+    description=(
+        "List every layer in the QGIS project with its type, geometry type, "
+        "feature count, CRS, visibility, and field names. "
+        "Use this first whenever you need to discover what layers exist."
+    ),
+    parameters={"type": "object", "properties": {}},
+)
+def _tool_list_layers(iface, _args: dict[str, Any]) -> dict[str, Any]:
+    project = QgsProject.instance()
+    active = iface.activeLayer() if iface else None
+    tree_root = project.layerTreeRoot()
+
+    _GEOM_NAMES = {
+        QgsWkbTypes.PointGeometry: "Point",
+        QgsWkbTypes.LineGeometry: "Line",
+        QgsWkbTypes.PolygonGeometry: "Polygon",
+    }
+
+    layers_out = []
+    for layer in project.mapLayers().values():
+        node = tree_root.findLayer(layer.id()) if tree_root else None
+        visible = node.isVisible() if node else True
+
+        entry: dict[str, Any] = {
+            "name": layer.name(),
+            "is_active": layer == active,
+            "is_visible": visible,
+            "crs": layer.crs().authid() or "?",
+        }
+
+        if layer.type() == QgsMapLayer.VectorLayer and isinstance(
+            layer, QgsVectorLayer
+        ):
+            entry["type"] = "vector"
+            entry["geometry_type"] = _GEOM_NAMES.get(layer.geometryType(), "Unknown")
+            entry["feature_count"] = layer.featureCount()
+            entry["selected_count"] = layer.selectedFeatureCount()
+            entry["fields"] = [f.name() for f in layer.fields()]
+        elif layer.type() == QgsMapLayer.RasterLayer:
+            entry["type"] = "raster"
+        else:
+            entry["type"] = "other"
+
+        layers_out.append(entry)
+
+    return {"ok": True, "layers": layers_out, "count": len(layers_out)}
+
+
+# ── NEW: qgis_get_layer_info ─────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_get_layer_info",
+    description=(
+        "Get rich metadata for a specific layer: geometry type, CRS, spatial extent, "
+        "feature count, all field names with data types, and sample data rows. "
+        "ALWAYS call this before writing attribute expressions or Python code that "
+        "references a layer — never guess field names."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {
+                "type": "string",
+                "description": "Name of the layer to inspect.",
+            },
+            "sample_rows": {
+                "type": "integer",
+                "description": "Number of sample feature rows to return (0–10, default 5).",
+            },
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_get_layer_info(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.PyQt.QtCore import QVariant
+
+    _FIELD_TYPES: dict[int, str] = {
+        QVariant.String: "string",
+        QVariant.Int: "integer",
+        QVariant.Double: "double",
+        QVariant.Bool: "boolean",
+        QVariant.Date: "date",
+        QVariant.DateTime: "datetime",
+        QVariant.LongLong: "integer",
+        QVariant.UInt: "integer",
+        QVariant.ULongLong: "integer",
+    }
+
+    layer = _require_layer(args["layer_name"])
+    n_samples = max(0, min(10, int(args.get("sample_rows", 5))))
+
+    info: dict[str, Any] = {
+        "ok": True,
+        "name": layer.name(),
+        "crs": layer.crs().authid() or "?",
+        "layer_type": "other",
+    }
+
+    if layer.type() == QgsMapLayer.RasterLayer:
+        info["layer_type"] = "raster"
+        ext = layer.extent()
+        info["extent"] = {
+            "xmin": round(ext.xMinimum(), 6),
+            "ymin": round(ext.yMinimum(), 6),
+            "xmax": round(ext.xMaximum(), 6),
+            "ymax": round(ext.yMaximum(), 6),
+        }
+        return info
+
+    if not (
+        layer.type() == QgsMapLayer.VectorLayer and isinstance(layer, QgsVectorLayer)
+    ):
+        return info
+
+    _GEOM_NAMES = {
+        QgsWkbTypes.PointGeometry: "Point",
+        QgsWkbTypes.LineGeometry: "Line",
+        QgsWkbTypes.PolygonGeometry: "Polygon",
+    }
+
+    info["layer_type"] = "vector"
+    info["geometry_type"] = _GEOM_NAMES.get(layer.geometryType(), "Unknown")
+    info["feature_count"] = layer.featureCount()
+    info["selected_count"] = layer.selectedFeatureCount()
+
+    ext = layer.extent()
+    info["extent"] = {
+        "xmin": round(ext.xMinimum(), 6),
+        "ymin": round(ext.yMinimum(), 6),
+        "xmax": round(ext.xMaximum(), 6),
+        "ymax": round(ext.yMaximum(), 6),
+    }
+
+    fields_info = [
+        {"name": f.name(), "type": _FIELD_TYPES.get(f.type(), "other")}
+        for f in layer.fields()
+    ]
+    info["fields"] = fields_info
+
+    if n_samples > 0:
+        field_names = [fi["name"] for fi in fields_info]
+        samples = []
+        for feat in layer.getFeatures():
+            if len(samples) >= n_samples:
+                break
+            row: dict[str, Any] = {"fid": feat.id()}
+            for fname in field_names:
+                v = feat.attribute(fname)
+                row[fname] = str(v)[:80] if v is not None else None
+            if feat.hasGeometry():
+                pt = feat.geometry().centroid().asPoint()
+                row["_centroid_x"] = round(pt.x(), 6)
+                row["_centroid_y"] = round(pt.y(), 6)
+            samples.append(row)
+        info["sample_rows"] = samples
+
+    return info
+
+
+# ── NEW: qgis_zoom_to_layer ──────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_zoom_to_layer",
+    description="Zoom the map canvas to show the full extent of a layer.",
     parameters={
         "type": "object",
         "properties": {
             "layer_name": {"type": "string"},
-            "limit": {"type": "integer"},
-            "offset": {"type": "integer"},
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_zoom_to_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
+    if iface is None:
+        raise ValueError("iface not available")
+    layer = _require_layer(args["layer_name"])
+    iface.setActiveLayer(layer)
+    iface.zoomToActiveLayer()
+    return {"ok": True, "layer_name": layer.name()}
+
+
+# ── NEW: qgis_set_layer_visibility ───────────────────────────────────
+
+
+@registry.register(
+    name="qgis_set_layer_visibility",
+    description="Show or hide a layer in the map canvas and layer panel.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "visible": {
+                "type": "boolean",
+                "description": "True to show the layer, False to hide it.",
+            },
+        },
+        "required": ["layer_name", "visible"],
+    },
+)
+def _tool_set_layer_visibility(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = _require_layer(args["layer_name"])
+    visible = _coerce_bool(args["visible"])
+
+    tree_root = QgsProject.instance().layerTreeRoot()
+    if tree_root is None:
+        raise ValueError("Layer tree not available")
+    node = tree_root.findLayer(layer.id())
+    if node is None:
+        raise ValueError(f"Layer '{layer.name()}' not found in layer tree")
+
+    node.setItemVisibilityChecked(visible)
+    _refresh_canvas(iface)
+    return {"ok": True, "layer_name": layer.name(), "visible": visible}
+
+
+@registry.register(
+    name="qgis_get_features",
+    description=(
+        "Get features from a vector layer. Attributes are returned as "
+        "{field_name: value} dictionaries (not positional lists). "
+        "Supports optional expression filtering and pagination via limit/offset."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of features to return (default 50).",
+            },
+            "offset": {
+                "type": "integer",
+                "description": "Number of features to skip for pagination (default 0).",
+            },
+            "expression": {
+                "type": "string",
+                "description": "Optional QGIS expression to filter returned features.",
+            },
         },
         "required": ["layer_name"],
     },
 )
 def _tool_get_features(iface, args: dict[str, Any]) -> dict[str, Any]:
-    layer = _require_vector_layer(args["layer_name"])
-    limit = int(args.get("limit", 100))
-    offset = int(args.get("offset", 0))
+    from qgis.core import QgsExpression, QgsFeatureRequest
 
+    layer = _require_vector_layer(args["layer_name"])
+    limit = int(args.get("limit", 50))
+    offset = int(args.get("offset", 0))
+    expression = str(args.get("expression", "")).strip()
+
+    request = QgsFeatureRequest()
+    if expression:
+        expr = QgsExpression(expression)
+        if expr.hasParserError():
+            raise ValueError(f"Invalid expression: {expr.parserErrorString()}")
+        request.setFilterExpression(expression)
+
+    field_names = [f.name() for f in layer.fields()]
     feats = []
-    for i, f in enumerate(layer.getFeatures()):
+    for i, feat in enumerate(layer.getFeatures(request)):
         if i < offset:
             continue
         if len(feats) >= limit:
             break
-        geom = f.geometry()
-        centroid_wkt = geom.centroid().asWkt() if geom and f.hasGeometry() else None
+
+        centroid_x = centroid_y = None
+        if feat.hasGeometry():
+            pt = feat.geometry().centroid().asPoint()
+            centroid_x = round(pt.x(), 6)
+            centroid_y = round(pt.y(), 6)
+
+        attrs: dict[str, Any] = {}
+        for fname in field_names:
+            v = feat.attribute(fname)
+            attrs[fname] = str(v)[:200] if v is not None else None
+
         feats.append(
             {
-                "id": f.id(),
-                "attributes": list(f.attributes()),
-                "centroid": centroid_wkt,
+                "id": feat.id(),
+                "attributes": attrs,
+                "centroid_x": centroid_x,
+                "centroid_y": centroid_y,
             }
         )
 
     return {
         "ok": True,
+        "fields": field_names,
         "features": feats,
         "total": layer.featureCount(),
         "offset": offset,
@@ -650,16 +955,25 @@ def _tool_select_by_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
     target = _require_vector_layer(args["target_layer"])
     distance = float(args.get("distance", 50.0))
 
+    # Build spatial index of every target feature.
     index = QgsSpatialIndex(target.getFeatures())
-    selected_ids = []
 
+    # Build a lookup dict so we can retrieve target features by ID cheaply.
+    target_by_id = {f.id(): f for f in target.getFeatures()}
+
+    selected_ids = []
     for feat in layer.getFeatures():
         geom = feat.geometry()
-        nearest_ids = index.nearestNeighbor(geom.boundingBox().center(), 5)
-        for nid in nearest_ids:
-            target_feat = target.getFeature(nid)
+        # Use a bounding-box search expanded by `distance` on each side — this
+        # finds ALL candidate neighbours, not just an arbitrary fixed count.
+        search_rect = geom.boundingBox()
+        search_rect.grow(distance)
+        candidate_ids = index.intersects(search_rect)
+        for nid in candidate_ids:
+            target_feat = target_by_id.get(nid)
             if (
-                target_feat.isValid()
+                target_feat is not None
+                and target_feat.isValid()
                 and geom.distance(target_feat.geometry()) <= distance
             ):
                 selected_ids.append(feat.id())
@@ -825,41 +1139,84 @@ def _tool_intersection(iface, args: dict[str, Any]) -> dict[str, Any]:
 
 @registry.register(
     name="qgis_add_field_and_calculate",
-    description="Add a new field and calculate its value using an expression.",
+    description=(
+        "Add a new field to a vector layer and populate it using a QGIS expression. "
+        "The expression is evaluated per feature using the proper QGIS expression engine. "
+        "Examples: '$area', '$length', '\"population\" / $area', "
+        '\'concat("name", " district")\'.'
+    ),
     parameters={
         "type": "object",
         "properties": {
             "layer_name": {"type": "string"},
-            "field_name": {"type": "string"},
-            "expression": {"type": "string"},
+            "field_name": {"type": "string", "description": "Name of the new field."},
+            "field_type": {
+                "type": "string",
+                "enum": ["string", "integer", "double"],
+                "description": "Data type for the new field (default: double).",
+            },
+            "expression": {
+                "type": "string",
+                "description": "QGIS expression to evaluate per feature.",
+            },
         },
         "required": ["layer_name", "field_name", "expression"],
     },
 )
 def _tool_add_field_and_calculate(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import (
+        QgsExpression,
+        QgsExpressionContext,
+        QgsExpressionContextUtils,
+    )
+
     layer = _require_vector_layer(args["layer_name"])
     field_name = str(args["field_name"])
-    expression = str(args["expression"])
+    expression_str = str(args["expression"])
+    ftype_str = str(args.get("field_type", "double")).lower()
+    ftype = _QVARIANT.get(ftype_str, QVariant.Double)
+
+    expr = QgsExpression(expression_str)
+    if expr.hasParserError():
+        raise ValueError(f"Invalid QGIS expression: {expr.parserErrorString()}")
 
     if not layer.startEditing():
         raise ValueError("Could not start editing layer")
 
-    layer.dataProvider().addAttributes([QgsField(field_name, QVariant.Double)])
+    layer.dataProvider().addAttributes([QgsField(field_name, ftype)])
     layer.updateFields()
     idx = layer.fields().indexFromName(field_name)
+    if idx < 0:
+        layer.rollBack()
+        raise ValueError(f"Field '{field_name}' could not be created")
 
-    for f in layer.getFeatures():
-        try:
-            value = f.evaluate(expression) if hasattr(f, "evaluate") else None
-            layer.changeAttributeValue(f.id(), idx, value if value is not None else 0.0)
-        except Exception:
-            layer.changeAttributeValue(f.id(), idx, 0.0)
+    ctx = QgsExpressionContext()
+    ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
 
-    layer.commitChanges()
+    errors = 0
+    for feat in layer.getFeatures():
+        ctx.setFeature(feat)
+        value = expr.evaluate(ctx)
+        if expr.hasEvalError():
+            value = None
+            errors += 1
+        layer.changeAttributeValue(feat.id(), idx, value)
+
+    if not layer.commitChanges():
+        err = layer.commitError() or "commitChanges failed"
+        layer.rollBack()
+        raise ValueError(err)
+
     layer.triggerRepaint()
     _refresh_canvas(iface)
 
-    return {"ok": True, "field_name": field_name}
+    return {
+        "ok": True,
+        "field_name": field_name,
+        "field_type": ftype_str,
+        "features_updated": layer.featureCount(),
+        "eval_errors": errors,
+    }
 
 
 @registry.register(
@@ -1229,31 +1586,43 @@ def _tool_select_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
 
 @registry.register(
     name="qgis_plan_and_execute",
-    description="Creates a workflow plan to achieve a goal and executes it automatically.",
+    description=(
+        "Creates a multi-step plan to achieve a complex GIS goal and executes it "
+        "automatically. Use for compound tasks like 'buffer roads by 50m then "
+        "intersect with buildings layer'."
+    ),
     parameters={
         "type": "object",
         "properties": {
-            "goal": {"type": "string"},
-            "context": {"type": "string"},
+            "goal": {
+                "type": "string",
+                "description": "The GIS task to accomplish, in plain language.",
+            },
+            "context": {
+                "type": "string",
+                "description": "Optional extra context (layer names, CRS, constraints).",
+            },
         },
-        "required": ["goal", "context"],
+        "required": ["goal"],
     },
 )
 def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
-    goal = str(args.get("goal", ""))
+    goal = str(args.get("goal", "")).strip()
     context = str(args.get("context", ""))
-
     if not goal:
         raise ValueError("goal is required")
 
-    from .ai_dock import AI_DOCK_INSTANCE
+    from qgis.core import QgsSettings
 
-    if AI_DOCK_INSTANCE is None:
-        raise ValueError("AI dock not initialized")
+    s = QgsSettings()
+    s.beginGroup("kewgis_ai_assistant")
+    url = s.value("api_endpoint", "https://api.openai.com/v1/chat/completions", str)
+    api_key = s.value("api_key", "", str)
+    model = s.value("model", "gpt-4o-mini", str)
+    s.endGroup()
 
-    url = getattr(AI_DOCK_INSTANCE, "url", "")
-    api_key = getattr(AI_DOCK_INSTANCE, "api_key", "")
-    model = getattr(AI_DOCK_INSTANCE, "model", "gpt-4o")
+    if not url:
+        raise ValueError("API endpoint not configured — open Settings to configure it")
 
     agent = WorkflowAgent(iface, url, api_key, model)
     return agent.run(goal, context)
@@ -1463,9 +1832,21 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
 # API Export
 # =====================================================================
 
+# Full tool list — includes qgis_execute_python_code and qgis_plan_and_execute.
+# Use with capable models (GPT-4o, Claude 3.5+, etc.).
 TOOLS = registry.tools
+
+# Reduced tool list for simple / weak / local models.
+# Omits tools that require the model to know PyQGIS internals:
+#   • qgis_execute_python_code  — requires accurate PyQGIS knowledge
+#   • qgis_plan_and_execute     — internal multi-LLM orchestration
+# Everything else (styling, querying, layer ops, spatial analysis) stays.
+_SIMPLE_MODE_EXCLUDED = {"qgis_execute_python_code", "qgis_plan_and_execute"}
+SIMPLE_MODE_TOOLS = [
+    t for t in registry.tools if t["function"]["name"] not in _SIMPLE_MODE_EXCLUDED
+]
 
 
 def execute_tool(name: str, arguments: dict[str, Any], iface) -> str:
-    """Run a tool by name; returns JSON string for the model (role=tool)."""
+    """Run a tool by name; returns a JSON string for the model (role=tool)."""
     return registry.execute(name, arguments, iface)

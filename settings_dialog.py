@@ -1,15 +1,31 @@
 from qgis.core import QgsSettings
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGroupBox,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QVBoxLayout,
 )
 
 SETTINGS_GROUP = "kewgis_ai_assistant"
+
+# Provider presets: (endpoint_url, default_model)
+_PROVIDERS = {
+    "OpenAI": (
+        "https://api.openai.com/v1/chat/completions",
+        "gpt-4o-mini",
+    ),
+    "Gemini": (
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "gemini-2.0-flash",
+    ),
+    "Custom": ("", ""),
+}
 
 
 class SettingsDialog(QDialog):
@@ -18,6 +34,12 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(self.tr("KewGIS AI Assistant — Settings"))
         self._settings = QgsSettings()
 
+        # --- Provider selector ---
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems(list(_PROVIDERS.keys()))
+        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
+
+        # --- API settings ---
         self.endpoint_edit = QLineEdit()
         self.endpoint_edit.setPlaceholderText("https://api.openai.com/v1/chat/completions")
 
@@ -28,17 +50,70 @@ class SettingsDialog(QDialog):
         self.model_edit = QLineEdit()
         self.model_edit.setPlaceholderText("gpt-4o-mini")
 
-        self.context_check = QCheckBox(self.tr("Include project / active layer context in requests"))
+        api_form = QFormLayout()
+        api_form.addRow(self.tr("Provider:"), self.provider_combo)
+        api_form.addRow(self.tr("Chat completions URL:"), self.endpoint_edit)
+        api_form.addRow(self.tr("API key:"), self.key_edit)
+        api_form.addRow(self.tr("Model:"), self.model_edit)
+
+        api_group = QGroupBox(self.tr("API Connection"))
+        api_group.setLayout(api_form)
+
+        # --- Context settings ---
+        self.context_check = QCheckBox(self.tr("Include project / layer context in requests"))
         self.context_check.setToolTip(
-            self.tr("Sends project title, map CRS, and active layer summary with each message.")
+            self.tr(
+                "Sends project title, map CRS, and layer summaries (including field names) "
+                "with each message. Recommended."
+            )
+        )
+        self.context_check.setChecked(True)
+
+        self.samples_check = QCheckBox(self.tr("Include sample data rows for active layer"))
+        self.samples_check.setToolTip(
+            self.tr(
+                "Sends the first 3 data rows of the active layer so the model can build "
+                "correct attribute expressions. Uses more tokens."
+            )
         )
 
-        form = QFormLayout()
-        form.addRow(self.tr("Chat completions URL:"), self.endpoint_edit)
-        form.addRow(self.tr("API key:"), self.key_edit)
-        form.addRow(self.tr("Model:"), self.model_edit)
-        form.addRow(self.context_check)
+        context_form = QFormLayout()
+        context_form.addRow(self.context_check)
+        context_form.addRow(self.samples_check)
 
+        context_group = QGroupBox(self.tr("Context"))
+        context_group.setLayout(context_form)
+
+        # --- Model capability settings ---
+        self.simple_mode_check = QCheckBox(
+            self.tr("Simple mode (recommended for weaker/local models)")
+        )
+        self.simple_mode_check.setToolTip(
+            self.tr(
+                "Hides the 'execute Python code' and 'plan and execute' tools from the model. "
+                "The model will use only structured declarative tools (styling, querying, "
+                "layer operations), which weaker models handle more reliably.\n\n"
+                "Disable this for capable models (GPT-4o, Claude 3.5+, Gemini 2.0) that can "
+                "write correct PyQGIS code."
+            )
+        )
+
+        hint_label = QLabel(
+            self.tr(
+                "<i>Simple mode is best for small/local models (Mistral-7B, Llama-3 8B, etc.). "
+                "Disable for frontier models that can reliably write Python.</i>"
+            )
+        )
+        hint_label.setWordWrap(True)
+
+        capability_form = QFormLayout()
+        capability_form.addRow(self.simple_mode_check)
+        capability_form.addRow(hint_label)
+
+        capability_group = QGroupBox(self.tr("Model Capability"))
+        capability_group.setLayout(capability_form)
+
+        # --- Buttons ---
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -46,13 +121,41 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
+        layout.addWidget(api_group)
+        layout.addWidget(context_group)
+        layout.addWidget(capability_group)
         layout.addWidget(buttons)
 
         self._load()
 
+    # ------------------------------------------------------------------
+    # Provider auto-fill
+    # ------------------------------------------------------------------
+
+    def _on_provider_changed(self, provider_name: str):
+        """Auto-fill endpoint URL and model placeholder when provider changes."""
+        preset = _PROVIDERS.get(provider_name)
+        if not preset:
+            return
+        url, model = preset
+        if provider_name == "Custom":
+            # Don't overwrite — let the user keep whatever they had
+            return
+        self.endpoint_edit.setText(url)
+        self.model_edit.setPlaceholderText(model)
+        # Only overwrite model text if it was a default from another provider
+        current_model = self.model_edit.text().strip()
+        known_defaults = {v[1] for v in _PROVIDERS.values() if v[1]}
+        if not current_model or current_model in known_defaults:
+            self.model_edit.setText(model)
+
+    # ------------------------------------------------------------------
+    # Load / save
+    # ------------------------------------------------------------------
+
     def _load(self):
         self._settings.beginGroup(SETTINGS_GROUP)
+        provider = self._settings.value("provider", "OpenAI", str)
         self.endpoint_edit.setText(
             self._settings.value(
                 "api_endpoint",
@@ -65,7 +168,20 @@ class SettingsDialog(QDialog):
         self.context_check.setChecked(
             self._settings.value("include_context", True, type=bool)
         )
+        self.samples_check.setChecked(
+            self._settings.value("include_samples", False, type=bool)
+        )
+        self.simple_mode_check.setChecked(
+            self._settings.value("simple_mode", False, type=bool)
+        )
         self._settings.endGroup()
+        # Set combo AFTER loading all fields so _on_provider_changed
+        # doesn't overwrite the saved endpoint/model.
+        idx = self.provider_combo.findText(provider)
+        if idx >= 0:
+            self.provider_combo.blockSignals(True)
+            self.provider_combo.setCurrentIndex(idx)
+            self.provider_combo.blockSignals(False)
 
     def _on_accept(self):
         url = self.endpoint_edit.text().strip()
@@ -73,9 +189,12 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, self.tr("Settings"), self.tr("Please enter an API URL."))
             return
         self._settings.beginGroup(SETTINGS_GROUP)
+        self._settings.setValue("provider", self.provider_combo.currentText())
         self._settings.setValue("api_endpoint", url)
         self._settings.setValue("api_key", self.key_edit.text())
         self._settings.setValue("model", self.model_edit.text().strip() or "gpt-4o-mini")
         self._settings.setValue("include_context", self.context_check.isChecked())
+        self._settings.setValue("include_samples", self.samples_check.isChecked())
+        self._settings.setValue("simple_mode", self.simple_mode_check.isChecked())
         self._settings.endGroup()
         self.accept()

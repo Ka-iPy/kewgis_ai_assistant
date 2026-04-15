@@ -68,6 +68,14 @@ MAX_CODE_LENGTH = 5000
 MAX_EXECUTION_TIME_SECONDS = 30
 MAX_MEMORY_MB = 500
 
+# Processing algorithm prefixes that are safe for AI-initiated execution.
+SAFE_PROCESSING_PREFIXES = [
+    "kewgis_arcgeek:",
+    "native:",
+    "qgis:",
+    "gdal:",
+]
+
 
 @dataclass
 class GuardRailsConfig:

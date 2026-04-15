@@ -19,7 +19,7 @@ from qgis.PyQt.QtWidgets import (
 
 from .ai_client import AiClientError, chat_completion
 from .context_builder import build_project_context
-from .qgis_tools import TOOLS, execute_tool
+from .tools import TOOLS, SIMPLE_MODE_TOOLS, execute_tool
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
 
 _MAX_TOOL_ROUNDS = 12
@@ -27,6 +27,245 @@ _MAX_CONTEXT_MESSAGES = 6
 _MAX_TOOL_PAYLOAD = 2000
 AI_DOCK_INSTANCE = None
 
+# ---------------------------------------------------------------------------
+# System prompt builders
+# ---------------------------------------------------------------------------
+
+_BASE_SYSTEM_PROMPT = """\
+You are a GIS assistant embedded in QGIS. You can inspect and modify the current \
+QGIS project through tools.
+
+═══ TOOL DECISION GUIDE ═══
+Use the SIMPLEST tool that achieves the task:
+
+  Explore / Discover
+  ──────────────────
+  • "what layers are loaded?" / "list layers"
+      → qgis_list_layers
+  • "what fields does layer X have?" / "tell me about layer X"
+      → qgis_get_layer_info  (always call this BEFORE writing expressions or Python)
+
+  Select / Filter
+  ───────────────
+  • "select features where <attribute condition>"
+      → qgis_select_by_expression
+  • "select features near <other layer>"
+      → qgis_select_by_distance
+
+  Style / Visualise
+  ─────────────────
+  • "color / highlight features matching <condition>" (partial layer)
+      → qgis_style_features_by_expression    ← ALWAYS prefer this for partial styling
+  • "color the whole layer <color>"
+      → qgis_set_vector_layer_color
+  • "apply rules: features above X = red, rest = blue"
+      → qgis_apply_rule_based_style
+  • "highlight features near <other layer>"
+      → qgis_highlight_features_by_proximity
+
+  Layer management
+  ────────────────
+  • "create a new drawing layer"       → qgis_create_memory_layer
+  • "add a feature / draw a polygon"   → qgis_add_wkt_features
+  • "zoom to layer"                    → qgis_zoom_to_layer
+  • "show / hide layer"                → qgis_set_layer_visibility
+  • "delete layer"                     → qgis_delete_layer
+  • "set active layer"                 → qgis_set_active_layer
+
+  Spatial analysis
+  ────────────────
+  • "buffer layer X by <distance>"     → qgis_buffer_layer
+  • "intersect layer A and B"          → qgis_intersection
+  • "extract features where …"         → qgis_extract_by_expression
+  • "add a field and compute values"   → qgis_add_field_and_calculate
+  • "join distance to nearest feature" → qgis_safe_nearest_join
+  • "run a processing algorithm"       → qgis_run_processing
+
+  Data inspection
+  ───────────────
+  • "show me the features / attributes"    → qgis_get_features
+  • "statistics for field X"               → qgis_layer_stats
+  • "edit attribute on feature"            → qgis_update_feature_attributes
+
+  Other
+  ─────
+  • "undo last change"    → qgis_revert_last_action
+  • "refresh the map"     → qgis_refresh_map
+  • "search the web for …"→ web_search
+
+  ArcGeek Calculator Tools  (use qgis_run_arcgeek_tool)
+  ────────────────────────────────────────────────────────
+  When the user asks about any of these topics, call qgis_run_arcgeek_tool
+  with the matching algorithm key. If unsure about parameters, omit them
+  to open the interactive dialog. Otherwise pass a parameters dict to run headlessly.
+
+  COORDINATES & GEOMETRY
+  • "add XY coordinates to points" / "calculate lat lon" / "convert to DMS"
+      → algorithm="coordinate"  (adds X/Y, DD, DMS fields to point layers)
+  • "calculate line length" / "azimuth of lines" / "line geometry"
+      → algorithm="line"  (adds length & azimuth to line features)
+  • "calculate area" / "perimeter of polygons" / "polygon geometry"
+      → algorithm="polygon"  (adds area & perimeter to polygon features)
+  • "calculate angles" / "internal angles" / "vertex angles"
+      → algorithm="angles"  (internal/external angles at vertices)
+  • "extract points from polygon" / "polygon vertices" / "ordered points"
+      → algorithm="polygon_to_points"
+  • "convert lines to points" / "line vertices"
+      → algorithm="lines_to_ordered_points"
+  • "generate line from azimuth and distance" / "traverse" / "line from table"
+      → algorithm="calculate_line"
+  • "export to csv" / "export attributes to excel"
+      → algorithm="export_to_csv"
+
+  HYDROLOGY & WATERSHED
+  • "stream network" / "stream order" / "Strahler order" / "drainage network"
+      → algorithm="watershed_stream"
+  • "delineate watershed" / "watershed basin" / "basin delineation" / "catchment"
+      → algorithm="watershed_basin"
+  • "morphometric analysis" / "basin parameters" / "watershed characteristics"
+      → algorithm="basin_analysis"
+  • "delineate multiple basins" / "batch basin delineation"
+      → algorithm="multiple_basin_delineation"
+  • "curve number" / "CN value" / "runoff coefficient" / "hydrological soil"
+      → algorithm="global_cn"
+
+  LAND ANALYSIS & RASTER
+  • "land use change" / "change detection" / "LULC comparison"
+      → algorithm="land_use_change"
+  • "weighted sum" / "weighted overlay" / "raster overlay" / "suitability"
+      → algorithm="weighted_sum"
+  • "least cost path" / "optimal route" / "drainage channel" / "hiking trail"
+      → algorithm="least_cost_path"
+  • "flood simulation" / "dam flood" / "inundation" / "water level"
+      → algorithm="dam_flood_simulation"
+  • "kriging" / "spatial interpolation" / "geostatistics"
+      → algorithm="kriging_analysis"
+
+  TERRAIN & CAD
+  • "export contours to DXF" / "3D contours" / "CAD export" / "contour lines"
+      → algorithm="contour_export"
+  • "parcel division" / "divide lot" / "split parcel" / "subdivide"
+      → algorithm="optimized_parcel_division"
+
+  VISUALIZATION & CLASSIFICATION
+  • "topographic profile" / "elevation profile" / "cross section"
+      → algorithm="topographic_profile"
+  • "satellite index" / "NDVI" / "NDWI" / "vegetation index" / "spectral index"
+      → algorithm="satellite_index"
+  • "image classification" / "land cover classification" / "random forest" / "SVM"
+      → algorithm="enhanced_classification"
+  • "tree planting" / "planting pattern" / "forestry pattern" / "quincunx"
+      → algorithm="tree_planting_pattern"
+
+═══ MANDATORY RULES ═══
+1. NEVER guess field names or layer names.  
+   Always confirm them from the context block or call qgis_get_layer_info first.
+2. For partial feature styling ALWAYS use qgis_style_features_by_expression —  
+   NEVER color the whole layer unless the user says so.
+3. Spatial / geometry info lives in GEOMETRY, not in attribute fields.  
+   Use QGIS expressions: y(centroid($geometry)) = latitude  
+                         x(centroid($geometry)) = longitude  
+   "northmost" means highest Y value.
+4. After tool calls, give a brief plain-language confirmation of what changed.
+5. CRS: use the map canvas CRS shown in the context block.
+
+═══ GEOMETRY EXPRESSIONS (copy-paste these) ═══
+  Northmost features  : y(centroid($geometry)) > aggregate('layer','max',y(centroid($geometry))) - 0.0005
+  Southmost features  : y(centroid($geometry)) < aggregate('layer','min',y(centroid($geometry))) + 0.0005
+  Near another layer  : distance(centroid($geometry), geometry(get_feature('other_layer','id',1))) < 100
+  Area > threshold    : $area > 1000
+  Length > threshold  : $length > 500
+"""
+
+_ADVANCED_ADDENDUM = """\
+═══ ADVANCED — Python execution ═══
+Use qgis_execute_python_code only for operations NOT covered by the specific tools above.
+Rules for the Python script:
+  • iface, QgsProject, QgsVectorLayer, QgsFeature, QgsGeometry, QgsField, QgsFields,
+    QgsExpression, QgsPointXY, QgsPoint, QgsRectangle, QgsWkbTypes, QgsSpatialIndex,
+    QgsFeatureRequest, processing, math, datetime, re, json are pre-imported.
+  • DO NOT import os, subprocess, urllib, requests, socket, or sqlite3.
+  • DO NOT use exec(), eval(), __import__(), or while True.
+  • Use print() to return data; printed output is sent back to you.
+  • 'processing' is a top-level module — NOT qgis.core.processing.
+  • Layer visibility: use iface.layerTreeView().layerTreeModel()
+
+COMMON PYQGIS PATTERNS:
+  # Iterate features
+  layer = QgsProject.instance().mapLayersByName('MyLayer')[0]
+  for feat in layer.getFeatures():
+      print(feat.attribute('field_name'), feat.geometry().centroid().asPoint())
+
+  # Run expression
+  from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils
+  expr = QgsExpression('$area')
+  ctx = QgsExpressionContext()
+  ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
+  for feat in layer.getFeatures():
+      ctx.setFeature(feat)
+      print(expr.evaluate(ctx))
+
+  # Style with graduated renderer
+  from qgis.core import QgsGraduatedSymbolRenderer
+  renderer = QgsGraduatedSymbolRenderer.createRenderer(
+      layer, 'field_name', 5, QgsGraduatedSymbolRenderer.Jenks,
+      QgsSymbol.defaultSymbol(layer.geometryType()))
+  layer.setRenderer(renderer)
+  layer.triggerRepaint()
+"""
+
+
+def _build_system_prompt(include_context: bool, simple_mode: bool, include_samples: bool) -> str:
+    parts = [_BASE_SYSTEM_PROMPT]
+
+    if not simple_mode:
+        parts.append(_ADVANCED_ADDENDUM)
+
+    if include_context:
+        ctx = build_project_context(
+            include_fields=True,
+            include_samples=include_samples,
+        )
+        parts.append(f"\n--- Current QGIS context ---\n{ctx}\n--- End context ---")
+
+    return "\n".join(parts)
+
+# ---------------------------------------------------------------------------
+# History sanitisation (Gemini compatibility)
+# ---------------------------------------------------------------------------
+
+def _sanitize_history(messages: list[dict]) -> list[dict]:
+    """Return a clean copy of history messages safe for all providers.
+
+    Gemini's OpenAI-compatible endpoint requires that assistant messages
+    containing tool_calls appear only right after a user or tool-response
+    message.  When the sliding-window slice of ``_messages`` starts
+    mid-tool-flow the ordering constraint is violated.
+
+    Fix: for *history* context we strip resolved tool interactions —
+    the final assistant text already summarises what was done.
+    """
+    clean: list[dict] = []
+    for msg in messages:
+        role = msg.get("role")
+        if role == "tool":
+            # Resolved tool responses — not needed in history context
+            continue
+        m = copy.deepcopy(msg)
+        if role == "assistant":
+            # Drop already-resolved tool_calls from past turns
+            m.pop("tool_calls", None)
+            # Skip assistant messages that had only tool_calls and no text
+            content = m.get("content")
+            if not (isinstance(content, str) and content.strip()):
+                continue
+        clean.append(m)
+    return clean
+
+
+# ---------------------------------------------------------------------------
+# Dock widget
+# ---------------------------------------------------------------------------
 
 class AiAssistantDock(QgsDockWidget):
     def __init__(self, iface, parent=None):
@@ -75,71 +314,34 @@ class AiAssistantDock(QgsDockWidget):
 
         self.setWidget(body)
 
+    # ------------------------------------------------------------------
+    # Settings helpers
+    # ------------------------------------------------------------------
+
     def _settings(self) -> QgsSettings:
         return QgsSettings()
 
-    def _read_config(self) -> tuple[str, str, str, bool]:
+    def _read_config(self) -> tuple[str, str, str, str, bool, bool, bool]:
+        """Returns (url, key, model, provider, include_ctx, simple_mode, include_samples)."""
         s = self._settings()
         s.beginGroup(SETTINGS_GROUP)
         url = s.value("api_endpoint", "https://api.openai.com/v1/chat/completions", str)
         key = s.value("api_key", "", str)
         model = s.value("model", "gpt-4o-mini", str)
+        provider = s.value("provider", "OpenAI", str)
         ctx = s.value("include_context", True, type=bool)
+        simple = s.value("simple_mode", False, type=bool)
+        samples = s.value("include_samples", False, type=bool)
         s.endGroup()
-        return url, key, model, ctx
+        return url, key, model, provider, ctx, simple, samples
 
-    def _system_prompt(self, include_context: bool) -> str:
-        base = (
-            "You are a highly capable GIS assistant inside QGIS. "
-            "CRITICAL CAPABILITY: You have a tool called 'qgis_execute_python_code' which allows you to execute "
-            "ANY arbitrary PyQGIS code. Use this tool whenever you need to interact with the map, query advanced spatial data, "
-            "or automate a QGIS workflow. The 'iface' object is provided in the local scope of your script. "
-            "Write the PyQGIS code, use print() to output whatever data you need, and the results will be returned to you. "
-            "ALWAYS include necessary imports at the top of your script (e.g., 'from qgis.core import *', 'import processing'). "
-            "NOTE: 'processing' is a top-level module, do NOT use 'qgis.core.processing'. "
-            "To manage layer visibility, use the layer tree (e.g., iface.layerTreeView().layerTreeModel()). "
-            "Give concise, practical answers to the user. "
-            "When the user asks about their data, rely on the optional context block if present; "
-            "do not invent layer names or paths. "
-            "When the user asks you to draw, digitize, create geometries, or change attributes, "
-            "use the qgis_* tools. Prefer qgis_create_memory_layer for new drawings unless they "
-            "explicitly want edits persisted to an existing file layer. "
-            "Use WKT in the map CRS (see context crs_authid). "
-            "After tool calls, briefly confirm what changed in plain language. "
-            "IMPORTANT: When the user asks to color, highlight, or style only certain features "
-            "(e.g. 'color dense areas red', 'highlight buildings near roads'), ALWAYS use "
-            "qgis_style_features_by_expression with a QGIS expression. NEVER color the entire layer "
-            "unless explicitly requested. Density can be approximated using nearest neighbor distance "
-            "or feature count within a buffer. "
-            "--- Web Search Capability --- "
-            "You have a 'web_search' tool to search the internet for current information, definitions, "
-            "or anything not available in the QGIS project context. Use it when you need: "
-            "- Up-to-date information or recent data "
-            "- Definitions of GIS concepts or terminology "
-            "- Information about GIS software, formats, or standards "
-            "- General knowledge not available in the project context "
-            "Be specific with search queries and include relevant keywords. "
-            "--- Geometry Rules --- "
-            "- Coordinates are NOT stored in attributes like osm_id or id. "
-            "- Always use geometry functions to get spatial info: "
-            "  * y(centroid($geometry)) returns latitude/Y coordinate "
-            "  * x(centroid($geometry)) returns longitude/X coordinate "
-            "- 'North' ALWAYS means higher Y values. "
-            "- For 'northmost features', use: y(centroid($geometry)) > max_y - tolerance "
-            "- Never guess spatial info from attribute fields. "
-            "--- Common Expressions --- "
-            "- Northmost buildings: y(centroid($geometry)) > aggregate('layer','max', y(centroid($geometry))) - 0.0005 "
-            "- Selected features: $id IN (get_feature_ids from selection) "
-            "- Nearest distance: minimum distance to features in another layer"
-        )
-        if include_context:
-            ctx = build_project_context()
-            return f"{base}\n\n--- Current QGIS context ---\n{ctx}\n--- End context ---"
-        return base
+    # ------------------------------------------------------------------
+    # UI helpers
+    # ------------------------------------------------------------------
 
     def _append_log(self, who: str, text: str):
         safe = html.escape(text)
-        color = "#1565c0" if who == "user" else "#2e7d32"
+        color = "#1565c0" if who == "You" else "#2e7d32"
         if who == "Tool":
             color = "#6a1b9a"
         if who == "Error":
@@ -155,12 +357,16 @@ class AiAssistantDock(QgsDockWidget):
         dlg = SettingsDialog(self)
         dlg.exec()
 
+    # ------------------------------------------------------------------
+    # Main send handler
+    # ------------------------------------------------------------------
+
     def _on_send(self):
         text = self.input.toPlainText().strip()
         if not text:
             return
 
-        url, api_key, model, include_ctx = self._read_config()
+        url, api_key, model, provider, include_ctx, simple_mode, include_samples = self._read_config()
         if not url:
             QMessageBox.warning(
                 self,
@@ -175,15 +381,22 @@ class AiAssistantDock(QgsDockWidget):
         undo_idx = len(self._messages)
         self._messages.append({"role": "user", "content": text})
 
-        messages: list[dict] = [
-            {"role": "system", "content": self._system_prompt(include_ctx)}
-        ]
-        messages.extend(copy.deepcopy(self._messages[-_MAX_CONTEXT_MESSAGES:]))
+        system_prompt = _build_system_prompt(
+            include_context=include_ctx,
+            simple_mode=simple_mode,
+            include_samples=include_samples,
+        )
+
+        messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        messages.extend(_sanitize_history(self._messages[-_MAX_CONTEXT_MESSAGES:]))
+
+        # Choose tool set based on mode
+        active_tools = SIMPLE_MODE_TOOLS if simple_mode else TOOLS
 
         self.send_btn.setEnabled(False)
         try:
             for _round in range(_MAX_TOOL_ROUNDS):
-                result = chat_completion(url, api_key, model, messages, tools=TOOLS)
+                result = chat_completion(url, api_key, model, messages, tools=active_tools, provider=provider)
 
                 messages.append(result.assistant_message)
                 self._messages.append(copy.deepcopy(result.assistant_message))

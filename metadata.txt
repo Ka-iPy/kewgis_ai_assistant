@@ -1,15 +1,16 @@
 [general]
 name=KewGIS AI Assistant
-description=Dockable panel to chat with an OpenAI-compatible LLM using your project context.
-about=Connects to any OpenAI-compatible HTTP API (OpenAI, local Ollama with OpenAI shim, etc.). Configure endpoint, model, and API key in Settings. Optionally includes the active layer and project title in each request. When the model supports OpenAI-style function calling, the assistant can create memory layers, add WKT features, and edit attributes via tools. API keys are stored in QGIS settings on this machine; use a dedicated key with low limits when possible.
+description=AI-powered QGIS assistant with 24 ArcGeek Calculator processing tools for coordinate, watershed, classification, and spatial analysis.
+about=Combines a dockable AI chat panel (OpenAI-compatible) with the full ArcGeek Calculator toolbox. The AI assistant can create memory layers, add WKT features, edit attributes, style layers, run spatial analysis, and invoke any of the 24 ArcGeek processing algorithms. Configure endpoint, model, and API key in Settings. Includes coordinate calculators, watershed/basin delineation, morphometric analysis, land use change detection, least cost path finder, satellite index calculator, enhanced image classification, kriging analysis, and more.
 category=Plugins
-version=0.2.0
+version=0.3.0
 qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 icon=icons/icon.svg
 author=KewGIS
 email=
-tags=ai,assistant,llm,openai,gpt
+tags=ai,assistant,llm,openai,gpt,arcgeek,coordinates,calculator,watershed,basin,hydrology,classification,kriging,satellite,topographic,profile,land use,flood,contour,cad,tree planting,least cost path,parcel,basemap
 homepage=
 tracker=
 repository=
+hasProcessingProvider=yes
