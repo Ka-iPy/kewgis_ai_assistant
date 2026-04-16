@@ -157,6 +157,28 @@ Use the SIMPLEST tool that achieves the task:
   • "tree planting" / "planting pattern" / "forestry pattern" / "quincunx"
       → algorithm="tree_planting_pattern"
 
+  GeoAI Deep Learning Panels  (use geoai_open_panel)
+  ──────────────────────────────────────────────────
+  When the user asks about deep learning / AI-based geospatial analysis,
+  open the corresponding panel with geoai_open_panel.
+  Each panel has its own UI for model loading, configuration, and inference.
+  On first use, a dependency installer will appear to download PyTorch & models.
+
+  • "detect trees" / "tree crown segmentation" / "forest analysis"
+      → panel="deepforest"
+  • "water segmentation" / "detect water bodies" / "water mask"
+      → panel="water_segmentation"
+  • "image caption" / "ask about an image" / "vision language model" / "VLM"
+      → panel="moondream"
+  • "segment anything" / "SAM" / "SAM2" / "interactive segmentation"
+      → panel="samgeo"
+  • "semantic segmentation" / "train segmentation model" / "U-Net" / "DeepLabV3"
+      → panel="segmentation"
+  • "instance segmentation" / "Mask R-CNN" / "object detection with masks"
+      → panel="instance_segmentation"
+  • "clear GPU" / "free VRAM" / "release GPU memory"
+      → geoai_clear_gpu
+
 ═══ MANDATORY RULES ═══
 1. NEVER guess field names or layer names.  
    Always confirm them from the context block or call qgis_get_layer_info first.
