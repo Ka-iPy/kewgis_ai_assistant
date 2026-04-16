@@ -4,7 +4,7 @@ import json
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QEvent
 from qgis.PyQt.QtGui import QFont
 from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
@@ -315,6 +315,7 @@ class AiAssistantDock(QgsDockWidget):
             self.tr("Ask about your map, data, or GIS workflow…")
         )
         self.input.setFixedHeight(72)
+        self.input.installEventFilter(self)
 
         row = QHBoxLayout()
         self.send_btn = QPushButton(self.tr("Send"))
@@ -335,6 +336,28 @@ class AiAssistantDock(QgsDockWidget):
         layout.addLayout(row)
 
         self.setWidget(body)
+
+    def eventFilter(self, obj, event):
+        event_types = (getattr(QEvent, "KeyPress", None), getattr(QEvent.Type, "KeyPress", None) if hasattr(QEvent, "Type") else None)
+        if obj == self.input and event.type() in [t for t in event_types if t is not None]:
+            key = event.key()
+            return_keys = (
+                getattr(Qt, "Key_Return", None), getattr(Qt, "Key_Enter", None),
+                getattr(Qt.Key, "Key_Return", None) if hasattr(Qt, "Key") else None,
+                getattr(Qt.Key, "Key_Enter", None) if hasattr(Qt, "Key") else None
+            )
+            is_return = key in [k for k in return_keys if k is not None]
+            
+            shift_mod = getattr(Qt, "ShiftModifier", None)
+            if shift_mod is None and hasattr(Qt, "KeyboardModifier"):
+                shift_mod = getattr(Qt.KeyboardModifier, "ShiftModifier", None)
+            
+            has_shift = bool(event.modifiers() & shift_mod) if shift_mod else False
+
+            if is_return and not has_shift:
+                self._on_send()
+                return True
+        return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------
     # Settings helpers
