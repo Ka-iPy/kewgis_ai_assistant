@@ -157,57 +157,13 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
         violation_msgs = [f"Line {v.line}: {v.message}" for v in violations]
         raise ValueError("Security violation detected:\n" + "\n".join(violation_msgs))
 
-    safe_context = {
-        "iface": iface,
-        "QgsProject": __import__("qgis.core", fromlist=["QgsProject"]).QgsProject,
-        "QgsVectorLayer": __import__(
-            "qgis.core", fromlist=["QgsVectorLayer"]
-        ).QgsVectorLayer,
-        "QgsFeature": __import__("qgis.core", fromlist=["QgsFeature"]).QgsFeature,
-        "QgsGeometry": __import__("qgis.core", fromlist=["QgsGeometry"]).QgsGeometry,
-        "QgsFields": __import__("qgis.core", fromlist=["QgsFields"]).QgsFields,
-        "QgsField": __import__("qgis.core", fromlist=["QgsField"]).QgsField,
-        "QgsExpression": __import__(
-            "qgis.core", fromlist=["QgsExpression"]
-        ).QgsExpression,
-        "QgsPointXY": __import__("qgis.core", fromlist=["QgsPointXY"]).QgsPointXY,
-        "QgsPoint": __import__("qgis.core", fromlist=["QgsPoint"]).QgsPoint,
-        "QgsRectangle": __import__("qgis.core", fromlist=["QgsRectangle"]).QgsRectangle,
-        "QgsWkbTypes": __import__("qgis.core", fromlist=["QgsWkbTypes"]).QgsWkbTypes,
-        "QgsSpatialIndex": __import__(
-            "qgis.core", fromlist=["QgsSpatialIndex"]
-        ).QgsSpatialIndex,
-        "QgsFeatureRequest": __import__(
-            "qgis.core", fromlist=["QgsFeatureRequest"]
-        ).QgsFeatureRequest,
-        "processing": __import__("qgis.core", fromlist=["processing"]).processing,
-        "math": __import__("math"),
-        "datetime": __import__("datetime"),
-        "re": __import__("re"),
-        "json": __import__("json"),
-        "print": print,
-        "len": len,
-        "range": range,
-        "str": str,
-        "int": int,
-        "float": float,
-        "list": list,
-        "dict": dict,
-        "set": set,
-        "tuple": tuple,
-        "min": min,
-        "max": max,
-        "sum": sum,
-        "abs": abs,
-        "sorted": sorted,
-        "enumerate": enumerate,
-        "zip": zip,
-        "map": map,
-        "filter": filter,
-        "any": any,
-        "all": all,
-    }
+    # -- Import processing safely (it's a top-level module, NOT qgis.core.processing)
+    try:
+        _processing = __import__("processing")
+    except ImportError:
+        _processing = None
 
+    # -- Whitelisted builtins available inside exec'd code
     safe_builtins = {
         "len": len,
         "range": range,
@@ -239,12 +195,45 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
         "print": print,
     }
 
+    # -- Build a SINGLE namespace used as both globals and locals.
+    #    This avoids the Python exec() scoping bug where list-comprehensions
+    #    and nested functions look up names in globals only, not locals.
+    _qgis_core = __import__("qgis.core", fromlist=["*"])
+    exec_globals = {
+        "__builtins__": safe_builtins,
+        # QGIS objects
+        "iface": iface,
+        "QgsProject": _qgis_core.QgsProject,
+        "QgsVectorLayer": _qgis_core.QgsVectorLayer,
+        "QgsFeature": _qgis_core.QgsFeature,
+        "QgsGeometry": _qgis_core.QgsGeometry,
+        "QgsFields": _qgis_core.QgsFields,
+        "QgsField": _qgis_core.QgsField,
+        "QgsExpression": _qgis_core.QgsExpression,
+        "QgsPointXY": _qgis_core.QgsPointXY,
+        "QgsPoint": _qgis_core.QgsPoint,
+        "QgsRectangle": _qgis_core.QgsRectangle,
+        "QgsWkbTypes": _qgis_core.QgsWkbTypes,
+        "QgsSpatialIndex": _qgis_core.QgsSpatialIndex,
+        "QgsFeatureRequest": _qgis_core.QgsFeatureRequest,
+        "QgsCoordinateReferenceSystem": _qgis_core.QgsCoordinateReferenceSystem,
+        "QgsCoordinateTransform": _qgis_core.QgsCoordinateTransform,
+        "QgsDistanceArea": _qgis_core.QgsDistanceArea,
+        "QgsMapLayerType": _qgis_core.QgsMapLayerType,
+        "processing": _processing,
+        # stdlib
+        "math": __import__("math"),
+        "datetime": __import__("datetime"),
+        "re": __import__("re"),
+        "json": __import__("json"),
+    }
+
     output = io.StringIO()
     error_output = ""
 
     try:
         with contextlib.redirect_stdout(output):
-            exec(code, {"__builtins__": safe_builtins}, safe_context)
+            exec(code, exec_globals)
     except Exception:
         error_output = traceback.format_exc()
 
