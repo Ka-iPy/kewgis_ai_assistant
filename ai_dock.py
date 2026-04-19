@@ -4,7 +4,7 @@ import json
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtCore import Qt, QEvent
+from qgis.PyQt.QtCore import Qt, QEvent, QTimer
 from qgis.PyQt.QtGui import QFont
 from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
@@ -337,6 +337,14 @@ class AiAssistantDock(QgsDockWidget):
 
         self.setWidget(body)
 
+        # --- Typing indicator ------------------------------------------
+        self._typing_timer = QTimer(self)
+        self._typing_timer.setInterval(400)
+        self._typing_timer.timeout.connect(self._animate_typing)
+        self._typing_phase = 0
+        _TYPING_ANCHOR = "_gaia_typing_indicator"
+        self._typing_anchor = _TYPING_ANCHOR
+
     def eventFilter(self, obj, event):
         event_types = (getattr(QEvent, "KeyPress", None), getattr(QEvent.Type, "KeyPress", None) if hasattr(QEvent, "Type") else None)
         if obj == self.input and event.type() in [t for t in event_types if t is not None]:
@@ -394,7 +402,54 @@ class AiAssistantDock(QgsDockWidget):
         self.log.append(f'<p><b style="color:{color}">{html.escape(who)}</b></p>')
         self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
 
+    # --- Typing indicator helpers ------------------------------------
+
+    _TYPING_FRAMES = ["●○○", "●●○", "●●●", "○●●", "○○●", "○○○"]
+
+    def _show_typing(self):
+        """Insert an animated 'Thinking' indicator at the end of the log."""
+        self._typing_phase = 0
+        dots = self._TYPING_FRAMES[0]
+        self.log.append(
+            f'<p id="{self._typing_anchor}">'
+            f'<b style="color:#757575">Assistant</b>  '
+            f'<span style="color:#9e9e9e; letter-spacing:2px">{dots}</span></p>'
+        )
+        self._typing_timer.start()
+
+    def _animate_typing(self):
+        """Cycle the dot animation in the typing indicator."""
+        self._typing_phase = (self._typing_phase + 1) % len(self._TYPING_FRAMES)
+        dots = self._TYPING_FRAMES[self._typing_phase]
+        # Find and replace the indicator line in the HTML
+        doc_html = self.log.toHtml()
+        import re
+        pattern = rf'(<p[^>]*id="{re.escape(self._typing_anchor)}"[^>]*>)(.*?)(</p>)'
+        replacement = (
+            rf'\1<b style="color:#757575">Assistant</b>  '
+            rf'<span style="color:#9e9e9e; letter-spacing:2px">{dots}</span>\3'
+        )
+        new_html, count = re.subn(pattern, replacement, doc_html, count=1, flags=re.DOTALL)
+        if count:
+            self.log.setHtml(new_html)
+            # Scroll to bottom
+            sb = self.log.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+    def _hide_typing(self):
+        """Remove the typing indicator from the log."""
+        self._typing_timer.stop()
+        doc_html = self.log.toHtml()
+        import re
+        pattern = rf'<p[^>]*id="{re.escape(self._typing_anchor)}"[^>]*>.*?</p>'
+        new_html = re.sub(pattern, "", doc_html, count=1, flags=re.DOTALL)
+        if new_html != doc_html:
+            self.log.setHtml(new_html)
+            sb = self.log.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
     def _clear_chat(self):
+        self._typing_timer.stop()
         self._messages.clear()
         self.log.clear()
 
@@ -439,9 +494,13 @@ class AiAssistantDock(QgsDockWidget):
         active_tools = SIMPLE_MODE_TOOLS if simple_mode else TOOLS
 
         self.send_btn.setEnabled(False)
+        self._show_typing()
         try:
             for _round in range(_MAX_TOOL_ROUNDS):
+                from qgis.PyQt.QtWidgets import QApplication
+                QApplication.processEvents()
                 result = chat_completion(url, api_key, model, messages, tools=active_tools, provider=provider)
+                self._hide_typing()
 
                 messages.append(result.assistant_message)
                 self._messages.append(copy.deepcopy(result.assistant_message))
@@ -499,6 +558,9 @@ class AiAssistantDock(QgsDockWidget):
                     }
                     messages.append(tool_msg)
                     self._messages.append(copy.deepcopy(tool_msg))
+
+                # Show typing again while waiting for the next tool round
+                self._show_typing()
             else:
                 raise AiClientError(
                     self.tr("Stopped: too many tool rounds ({0}).").format(
@@ -510,4 +572,5 @@ class AiAssistantDock(QgsDockWidget):
             self._messages = self._messages[:undo_idx]
             self._append_log("Error", str(e))
         finally:
+            self._hide_typing()
             self.send_btn.setEnabled(True)

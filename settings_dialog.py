@@ -24,6 +24,10 @@ _PROVIDERS = {
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         "gemini-2.0-flash",
     ),
+    "Claude": (
+        "https://api.anthropic.com/v1/messages",
+        "claude-sonnet-4-20250514",
+    ),
     "Custom": ("", ""),
 }
 
