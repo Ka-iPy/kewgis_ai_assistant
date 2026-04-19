@@ -1,4 +1,4 @@
 def classFactory(iface):
-    from .plugin import KewGISAiAssistantPlugin
+    from .plugin import GaiaAlphaPlugin
 
-    return KewGISAiAssistantPlugin(iface)
+    return GaiaAlphaPlugin(iface)

@@ -1,5 +1,5 @@
 [general]
-name=KewGIS AI Assistant
+name=GAIA-alpha
 description=AI-powered QGIS assistant with GeoAI Deep Learning integration and 24 ArcGeek Calculator processing tools.
 about=Combines a dockable AI chat panel with GeoAI deep learning panels and the ArcGeek Calculator toolbox. Features Moondream VLM, Segment Anything (SAM), Semantic & Instance Segmentation, DeepForest, and OmniWaterMask. The AI assistant can control QGIS, run deep learning models, and invoke processing algorithms.
 category=Plugins
@@ -7,7 +7,7 @@ version=0.3.0
 qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 icon=icons/icon.svg
-author=KewGIS
+author=GAIA
 email=
 tags=ai,assistant,llm,openai,geoai,deep learning,segmentation,sam,moondream,vlm,pytorch,arcgeek,calculator,hydrology
 homepage=

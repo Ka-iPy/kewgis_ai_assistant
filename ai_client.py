@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 # Cloudflare (and similar) often return HTTP 403 "error code: 1010" for the default
 # Python-urllib User-Agent (browser integrity / bot heuristics). Use an explicit app UA.
-_DEFAULT_UA = "KewGIS-AI-Assistant/0.2 (QGIS plugin; OpenAI-compatible chat client)"
+_DEFAULT_UA = "GAIA-alpha/0.2 (QGIS plugin; OpenAI-compatible chat client)"
 
 
 class AiClientError(Exception):
@@ -68,6 +68,12 @@ def chat_completion(
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
+        if e.code == 429:
+            raise AiClientError(
+                "Rate limit reached — your API quota has been exceeded. "
+                "Please wait a moment and try again, or check your plan "
+                "and billing details with your provider."
+            ) from e
         raise AiClientError(f"HTTP {e.code}: {detail or e.reason}") from e
     except urllib.error.URLError as e:
         raise AiClientError(str(e.reason if hasattr(e, "reason") else e)) from e

@@ -16,7 +16,7 @@ from .helpers import refresh_canvas
 from .registry import registry
 
 # Nominatim requires a descriptive User-Agent (usage policy).
-_UA = "KewGIS-AI-Assistant/0.2 (QGIS plugin; OSM Nominatim/Overpass client)"
+_UA = "GAIA-alpha/0.2 (QGIS plugin; OSM Nominatim/Overpass client)"
 _NOMINATIM_BASE = "https://nominatim.openstreetmap.org"
 _OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 _TIMEOUT = 30  # seconds

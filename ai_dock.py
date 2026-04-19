@@ -292,8 +292,8 @@ def _sanitize_history(messages: list[dict]) -> list[dict]:
 class AiAssistantDock(QgsDockWidget):
     def __init__(self, iface, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(self.tr("KewGIS AI Assistant"))
-        self.setObjectName("KewGISAiAssistantDock")
+        self.setWindowTitle(self.tr("GAIA-alpha"))
+        self.setObjectName("GaiaAlphaDock")
 
         self.iface = iface
         self._messages: list[dict] = []
@@ -415,7 +415,7 @@ class AiAssistantDock(QgsDockWidget):
         if not url:
             QMessageBox.warning(
                 self,
-                self.tr("KewGIS AI Assistant"),
+                self.tr("GAIA-alpha"),
                 self.tr("Configure the API URL in Settings first."),
             )
             return

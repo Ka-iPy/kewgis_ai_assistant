@@ -30,20 +30,20 @@ from .scripts.enhanced_classification_algorithm import EnhancedClassificationAlg
 from .scripts.multiple_basin_delineation import MultipleBasinDelineationAlgorithm
 
 
-class KewGISArcGeekProvider(QgsProcessingProvider):
+class GaiaArcGeekProvider(QgsProcessingProvider):
     """Provides all ArcGeek Calculator algorithms to the QGIS Processing Toolbox."""
 
     def __init__(self):
         super().__init__()
 
     def id(self):
-        return "kewgis_arcgeek"
+        return "gaia_arcgeek"
 
     def name(self):
-        return "KewGIS ArcGeek Calculator"
+        return "GAIA ArcGeek Calculator"
 
     def longName(self):
-        return "KewGIS ArcGeek Calculator — Coordinate, Watershed, & Analysis Tools"
+        return "GAIA ArcGeek Calculator — Coordinate, Watershed, & Analysis Tools"
 
     def icon(self):
         icon_path = os.path.join(os.path.dirname(__file__), "icons", "arcgeek", "calculate_xy.png")

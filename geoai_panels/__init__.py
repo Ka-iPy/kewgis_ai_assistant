@@ -15,7 +15,7 @@ import sys
 
 # Path to the GeoAI QGIS plugin package (geoai/qgis_plugin/geoai/).
 _PLUGIN_SRC = os.path.join(
-    os.path.dirname(os.path.dirname(__file__)),  # kewgis_ai_assistant/
+    os.path.dirname(os.path.dirname(__file__)),  # gaia_alpha/
     "geoai", "qgis_plugin",
 )
 
@@ -62,7 +62,7 @@ def ensure_dependencies(iface, action_name: str) -> bool:
 
 
 def get_icon_path(filename: str) -> str:
-    """Return the absolute path to a GeoAI icon bundled with KewGIS.
+    """Return the absolute path to a GeoAI icon bundled with GAIA.
 
     Args:
         filename: Icon file name (e.g. ``"deepforest.svg"``).
@@ -70,5 +70,5 @@ def get_icon_path(filename: str) -> str:
     Returns:
         Absolute path to the icon file (may not exist if not bundled).
     """
-    kewgis_dir = os.path.dirname(os.path.dirname(__file__))
-    return os.path.join(kewgis_dir, "icons", "geoai", filename)
+    gaia_dir = os.path.dirname(os.path.dirname(__file__))
+    return os.path.join(gaia_dir, "icons", "geoai", filename)

@@ -19,6 +19,7 @@ from . import advanced_tools  # noqa: F401
 from . import arcgeek_tools  # noqa: F401
 from . import geoai_tools  # noqa: F401
 from . import osm_tools  # noqa: F401
+from . import suitability_tools  # noqa: F401
 
 # 3) Public API (backwards-compatible with old qgis_tools.py consumers)
 TOOLS = registry.tools

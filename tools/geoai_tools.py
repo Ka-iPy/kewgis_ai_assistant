@@ -67,7 +67,7 @@ def _tool_open_geoai_panel(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     # The plugin instance is stored on the dock's parent hierarchy or
     # we can reach the toggle method via the plugin class.
-    # We need to find the KewGISAiAssistantPlugin instance.
+    # We need to find the GaiaAlphaPlugin instance.
     try:
         from qgis.utils import plugins
 
@@ -80,7 +80,7 @@ def _tool_open_geoai_panel(iface, args: dict[str, Any]) -> dict[str, Any]:
         if plugin is None:
             return {
                 "ok": False,
-                "error": "Could not find KewGIS plugin instance.",
+                "error": "Could not find GAIA plugin instance.",
             }
 
         plugin._toggle_geoai_dock(panel_key)
@@ -118,7 +118,7 @@ def _tool_clear_gpu(iface, args: dict[str, Any]) -> dict[str, Any]:
         if plugin is None:
             return {
                 "ok": False,
-                "error": "Could not find KewGIS plugin instance.",
+                "error": "Could not find GAIA plugin instance.",
             }
 
         plugin._clear_geoai_gpu_memory()

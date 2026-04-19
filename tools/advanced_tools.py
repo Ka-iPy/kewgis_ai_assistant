@@ -49,7 +49,7 @@ def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
     from qgis.core import QgsSettings
 
     s = QgsSettings()
-    s.beginGroup("kewgis_ai_assistant")
+    s.beginGroup("gaia_alpha")
     url = s.value("api_endpoint", "https://api.openai.com/v1/chat/completions", str)
     api_key = s.value("api_key", "", str)
     model = s.value("model", "gpt-4o-mini", str)

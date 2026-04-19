@@ -14,14 +14,14 @@ from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QMenu
 
 from .ai_dock import AiAssistantDock
-from .arcgeek_provider import ARCGEEK_ALGORITHMS, KewGISArcGeekProvider
+from .arcgeek_provider import ARCGEEK_ALGORITHMS, GaiaArcGeekProvider
 from .scripts.basemap_manager import BasemapManager
 from .scripts.go_to_xy import GoToXYDialog
 from .scripts.screen_capture import run_screen_capture
 from .geoai_panels import ensure_dependencies, get_icon_path, ensure_geoai_plugin_importable
 
 
-class KewGISAiAssistantPlugin:
+class GaiaAlphaPlugin:
     """Main plugin class — AI Assistant dock + ArcGeek Calculator tools."""
 
     def __init__(self, iface):
@@ -33,7 +33,7 @@ class KewGISAiAssistantPlugin:
         self.dock_action: Optional[QAction] = None
 
         # ArcGeek state
-        self.provider: Optional[KewGISArcGeekProvider] = None
+        self.provider: Optional[GaiaArcGeekProvider] = None
         self.arcgeek_actions: list[QAction] = []
         self.context_menu_actions: list[QAction] = []
         self.go_to_xy_dialog: Optional[GoToXYDialog] = None
@@ -59,13 +59,13 @@ class KewGISAiAssistantPlugin:
         icon = QIcon(icon_path) if os.path.isfile(icon_path) else QIcon()
 
         self.dock_action = QAction(
-            icon, self.tr("KewGIS AI Assistant"), self.iface.mainWindow()
+            icon, self.tr("GAIA-alpha"), self.iface.mainWindow()
         )
-        self.dock_action.setObjectName("KewGISAiAssistantAction")
+        self.dock_action.setObjectName("GaiaAlphaAction")
         self.dock_action.setCheckable(True)
         self.dock_action.setToolTip(self.tr("Show or hide the AI assistant dock"))
         self.dock_action.triggered.connect(self._toggle_dock)
-        self.iface.addPluginToMenu(self.tr("&KewGIS AI"), self.dock_action)
+        self.iface.addPluginToMenu(self.tr("&GAIA"), self.dock_action)
 
         self.dock = AiAssistantDock(self.iface, self.iface.mainWindow())
         self.dock.setAllowedAreas(
@@ -77,10 +77,10 @@ class KewGISAiAssistantPlugin:
         self.dock.hide()
 
         # ---- ArcGeek Processing Provider ----
-        self.provider = KewGISArcGeekProvider()
+        self.provider = GaiaArcGeekProvider()
         QgsApplication.processingRegistry().addProvider(self.provider)
 
-        # ---- ArcGeek menu items (submenu under &KewGIS AI) ----
+        # ---- ArcGeek menu items (submenu under &GAIA) ----
         self._build_arcgeek_menu()
 
         # ---- Context menus ----
@@ -109,7 +109,7 @@ class KewGISAiAssistantPlugin:
     # ------------------------------------------------------------------
 
     def _build_arcgeek_menu(self):
-        menu_label = self.tr("&KewGIS AI")
+        menu_label = self.tr("&GAIA")
 
         # Helper to create & register an action
         def _add(label: str, callback, icon_file: str):
@@ -421,7 +421,7 @@ class KewGISAiAssistantPlugin:
     @staticmethod
     def tr(msg: str) -> str:
         from qgis.PyQt.QtCore import QCoreApplication
-        return QCoreApplication.translate("KewGISAiAssistantPlugin", msg)
+        return QCoreApplication.translate("GaiaAlphaPlugin", msg)
 
     # ------------------------------------------------------------------
     # Unload
@@ -436,7 +436,7 @@ class KewGISAiAssistantPlugin:
             self.dock = None
 
         if self.dock_action is not None:
-            self.iface.removePluginMenu(self.tr("&KewGIS AI"), self.dock_action)
+            self.iface.removePluginMenu(self.tr("&GAIA"), self.dock_action)
             self.dock_action.deleteLater()
             self.dock_action = None
 
@@ -450,7 +450,7 @@ class KewGISAiAssistantPlugin:
         self._geoai_docks.clear()
 
         # ArcGeek actions
-        menu_label = self.tr("&KewGIS AI")
+        menu_label = self.tr("&GAIA")
         for action in self.arcgeek_actions:
             self.iface.removePluginMenu(menu_label, action)
         self.arcgeek_actions.clear()

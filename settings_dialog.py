@@ -12,7 +12,7 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
 )
 
-SETTINGS_GROUP = "kewgis_ai_assistant"
+SETTINGS_GROUP = "gaia_alpha"
 
 # Provider presets: (endpoint_url, default_model)
 _PROVIDERS = {
@@ -31,7 +31,7 @@ _PROVIDERS = {
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(self.tr("KewGIS AI Assistant — Settings"))
+        self.setWindowTitle(self.tr("GAIA-alpha — Settings"))
         self._settings = QgsSettings()
 
         # --- Provider selector ---

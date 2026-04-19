@@ -70,7 +70,7 @@ MAX_MEMORY_MB = 500
 
 # Processing algorithm prefixes that are safe for AI-initiated execution.
 SAFE_PROCESSING_PREFIXES = [
-    "kewgis_arcgeek:",
+    "gaia_arcgeek:",
     "native:",
     "qgis:",
     "gdal:",
