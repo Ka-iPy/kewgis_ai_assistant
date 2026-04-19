@@ -180,7 +180,7 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
         "QgsFeatureRequest": __import__(
             "qgis.core", fromlist=["QgsFeatureRequest"]
         ).QgsFeatureRequest,
-        "processing": __import__("qgis.core", fromlist=["processing"]).processing,
+        "processing": __import__("processing"),
         "math": __import__("math"),
         "datetime": __import__("datetime"),
         "re": __import__("re"),
