@@ -119,6 +119,15 @@ def _tool_web_search(iface, args):
 # ── qgis_execute_python_code ─────────────────────────────────────────
 
 
+def _safe_qt_import(name: str, module: str = "PyQt5.QtCore"):
+    """Import a Qt class safely, returning None if unavailable."""
+    try:
+        mod = __import__(module, fromlist=[name])
+        return getattr(mod, name, None)
+    except (ImportError, AttributeError):
+        return None
+
+
 @registry.register(
     name="qgis_execute_python_code",
     description=(
@@ -157,54 +166,142 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
         violation_msgs = [f"Line {v.line}: {v.message}" for v in violations]
         raise ValueError("Security violation detected:\n" + "\n".join(violation_msgs))
 
-    # -- Import processing safely (it's a top-level module, NOT qgis.core.processing)
-    try:
-        _processing = __import__("processing")
-    except ImportError:
-        _processing = None
+    # -- Safe __import__ wrapper: only allow whitelisted modules ----------
+    _ALLOWED_MODULES = frozenset({
+        # QGIS / PyQt
+        "qgis", "qgis.core", "qgis.gui", "qgis.analysis", "qgis.utils",
+        "PyQt5", "PyQt5.QtCore", "PyQt5.QtGui", "PyQt5.QtWidgets",
+        "processing",
+        # stdlib safe subset
+        "math", "datetime", "re", "json", "collections", "itertools",
+        "functools", "operator", "copy", "decimal", "fractions",
+        "statistics", "random", "string", "textwrap", "enum",
+    })
+    _real_import = __import__
 
-    # -- Whitelisted builtins available inside exec'd code
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        # Resolve the top-level module being requested
+        top = name.split(".")[0]
+        if name not in _ALLOWED_MODULES and top not in {
+            m.split(".")[0] for m in _ALLOWED_MODULES
+        }:
+            raise ImportError(
+                f"Import of '{name}' is not allowed in the sandbox. "
+                f"Allowed: {', '.join(sorted(_ALLOWED_MODULES))}"
+            )
+        return _real_import(name, globals, locals, fromlist, level)
+
+    # -- Builtins -----------------------------------------------------------
     safe_builtins = {
-        "len": len,
-        "range": range,
-        "str": str,
+        # types & constructors
+        "bool": bool,
         "int": int,
         "float": float,
-        "bool": bool,
+        "complex": complex,
+        "str": str,
+        "bytes": bytes,
+        "bytearray": bytearray,
         "list": list,
         "dict": dict,
         "tuple": tuple,
         "set": set,
+        "frozenset": frozenset,
+        "object": object,
+        "type": type,
+        "property": property,
+        "staticmethod": staticmethod,
+        "classmethod": classmethod,
+        "super": super,
+        # numeric / math
+        "abs": abs,
+        "round": round,
         "min": min,
         "max": max,
         "sum": sum,
-        "abs": abs,
-        "round": round,
-        "sorted": sorted,
+        "pow": pow,
+        "divmod": divmod,
+        # iterables
+        "len": len,
+        "range": range,
         "enumerate": enumerate,
         "zip": zip,
         "map": map,
         "filter": filter,
+        "sorted": sorted,
+        "reversed": reversed,
+        "iter": iter,
+        "next": next,
         "any": any,
         "all": all,
+        "slice": slice,
+        # string / repr
+        "repr": repr,
+        "format": format,
+        "chr": chr,
+        "ord": ord,
+        "hex": hex,
+        "bin": bin,
+        "oct": oct,
+        "ascii": ascii,
+        # introspection
         "isinstance": isinstance,
-        "type": type,
+        "issubclass": issubclass,
+        "callable": callable,
         "hasattr": hasattr,
         "getattr": getattr,
         "setattr": setattr,
+        "delattr": delattr,
+        "id": id,
+        "dir": dir,
+        "vars": vars,
+        "hash": hash,
+        # IO
         "print": print,
+        # import
+        "__import__": _safe_import,
+        # constants
+        "True": True,
+        "False": False,
+        "None": None,
+        # exceptions (needed for try/except and raise in user code)
+        "Exception": Exception,
+        "BaseException": BaseException,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "KeyError": KeyError,
+        "IndexError": IndexError,
+        "AttributeError": AttributeError,
+        "NameError": NameError,
+        "RuntimeError": RuntimeError,
+        "StopIteration": StopIteration,
+        "NotImplementedError": NotImplementedError,
+        "ZeroDivisionError": ZeroDivisionError,
+        "ImportError": ImportError,
+        "OSError": OSError,
+        "IOError": IOError,
+        "ArithmeticError": ArithmeticError,
+        "LookupError": LookupError,
     }
+
+    # -- QGIS core imports --------------------------------------------------
+    _qgis_core = __import__("qgis.core", fromlist=["*"])
+
+    # Import processing safely
+    try:
+        import processing as _processing_mod
+    except ImportError:
+        _processing_mod = None
 
     # -- Build a SINGLE namespace used as both globals and locals.
     #    This avoids the Python exec() scoping bug where list-comprehensions
     #    and nested functions look up names in globals only, not locals.
-    _qgis_core = __import__("qgis.core", fromlist=["*"])
     exec_globals = {
         "__builtins__": safe_builtins,
         # QGIS objects
         "iface": iface,
         "QgsProject": _qgis_core.QgsProject,
         "QgsVectorLayer": _qgis_core.QgsVectorLayer,
+        "QgsRasterLayer": getattr(_qgis_core, "QgsRasterLayer", None),
         "QgsFeature": _qgis_core.QgsFeature,
         "QgsGeometry": _qgis_core.QgsGeometry,
         "QgsFields": _qgis_core.QgsFields,
@@ -219,8 +316,25 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
         "QgsCoordinateReferenceSystem": _qgis_core.QgsCoordinateReferenceSystem,
         "QgsCoordinateTransform": _qgis_core.QgsCoordinateTransform,
         "QgsDistanceArea": _qgis_core.QgsDistanceArea,
-        "QgsMapLayerType": _qgis_core.QgsMapLayerType,
-        "processing": _processing,
+        "QgsMapLayerType": getattr(_qgis_core, "QgsMapLayerType", None),
+        "QgsMapLayer": getattr(_qgis_core, "QgsMapLayer", None),
+        "QgsProcessingFeedback": getattr(_qgis_core, "QgsProcessingFeedback", None),
+        "QgsVectorFileWriter": getattr(_qgis_core, "QgsVectorFileWriter", None),
+        "QgsSymbol": getattr(_qgis_core, "QgsSymbol", None),
+        "QgsMarkerSymbol": getattr(_qgis_core, "QgsMarkerSymbol", None),
+        "QgsLineSymbol": getattr(_qgis_core, "QgsLineSymbol", None),
+        "QgsFillSymbol": getattr(_qgis_core, "QgsFillSymbol", None),
+        "QgsSingleSymbolRenderer": getattr(_qgis_core, "QgsSingleSymbolRenderer", None),
+        "QgsCategorizedSymbolRenderer": getattr(_qgis_core, "QgsCategorizedSymbolRenderer", None),
+        "QgsGraduatedSymbolRenderer": getattr(_qgis_core, "QgsGraduatedSymbolRenderer", None),
+        "QgsRendererCategory": getattr(_qgis_core, "QgsRendererCategory", None),
+        "QgsRendererRange": getattr(_qgis_core, "QgsRendererRange", None),
+        "Qgis": getattr(_qgis_core, "Qgis", None),
+        "processing": _processing_mod,
+        # PyQt5/Qt types commonly needed
+        "QVariant": _safe_qt_import("QVariant"),
+        "Qt": _safe_qt_import("Qt"),
+        "QColor": _safe_qt_import("QColor", "PyQt5.QtGui"),
         # stdlib
         "math": __import__("math"),
         "datetime": __import__("datetime"),

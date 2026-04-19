@@ -149,23 +149,23 @@ class GuardRails:
                         GuardRailsViolation(message, pattern, line=line_num)
                     )
 
-        for blocked_mod in self.config.blocked_modules:
-            if re.search(rf"^\s*import\s+{blocked_mod}", line, re.MULTILINE):
-                violations.append(
-                    GuardRailsViolation(
-                        f"Import of '{blocked_mod}' is not allowed",
-                        f"import {blocked_mod}",
-                        line=line_num,
+            for blocked_mod in self.config.blocked_modules:
+                if re.search(rf"^\s*import\s+{blocked_mod}", line, re.MULTILINE):
+                    violations.append(
+                        GuardRailsViolation(
+                            f"Import of '{blocked_mod}' is not allowed",
+                            f"import {blocked_mod}",
+                            line=line_num,
+                        )
                     )
-                )
-            if re.search(rf"^\s*from\s+{blocked_mod}\s+import", line, re.MULTILINE):
-                violations.append(
-                    GuardRailsViolation(
-                        f"Import from '{blocked_mod}' is not allowed",
-                        f"from {blocked_mod}",
-                        line=line_num,
+                if re.search(rf"^\s*from\s+{blocked_mod}\s+import", line, re.MULTILINE):
+                    violations.append(
+                        GuardRailsViolation(
+                            f"Import from '{blocked_mod}' is not allowed",
+                            f"from {blocked_mod}",
+                            line=line_num,
+                        )
                     )
-                )
 
         return violations
 
