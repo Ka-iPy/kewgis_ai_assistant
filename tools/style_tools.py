@@ -149,28 +149,43 @@ def _tool_color_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_style_features_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import (
+        QgsExpression,
+        QgsExpressionContext,
+        QgsExpressionContextUtils,
+        QgsSingleSymbolRenderer,
+    )
+
     layer = require_vector_layer(args["layer_name"])
     expression = str(args["expression"])
     color = str(args.get("color", "#ff0000"))
 
-    current_sym = (
-        layer.renderer().symbol()
-        if layer.renderer()
-        else QgsSymbol.defaultSymbol(layer.geometryType())
-    )
+    # Safely extract a symbol from any renderer type
+    renderer = layer.renderer()
+    current_sym = None
+    if renderer is not None:
+        if isinstance(renderer, QgsSingleSymbolRenderer):
+            current_sym = renderer.symbol()
+        elif isinstance(renderer, QgsRuleBasedRenderer):
+            # Grab the symbol from the first child rule, if any
+            children = renderer.rootRule().children()
+            if children and children[0].symbol():
+                current_sym = children[0].symbol()
+        elif hasattr(renderer, "symbols"):
+            # Handles QgsCategorizedSymbolRenderer, QgsGraduatedSymbolRenderer, etc.
+            ctx = QgsExpressionContext()
+            ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
+            syms = renderer.symbols(ctx)
+            if syms:
+                current_sym = syms[0]
+    if current_sym is None:
+        current_sym = QgsSymbol.defaultSymbol(layer.geometryType())
 
     sym_matched = current_sym.clone()
     sym_matched.setColor(QColor(color))
     sym_default = current_sym.clone()
 
-    renderer = layer.renderer()
-
-    if isinstance(renderer, QgsRuleBasedRenderer):
-        root = renderer.rootRule().clone()
-        for child in list(root.children()):
-            root.removeChild(child)
-    else:
-        root = QgsRuleBasedRenderer.Rule(None)
+    root = QgsRuleBasedRenderer.Rule(None)
 
     matched_rule = QgsRuleBasedRenderer.Rule(sym_matched)
     matched_rule.setFilterExpression(expression)
@@ -185,11 +200,16 @@ def _tool_style_features_by_expression(iface, args: dict[str, Any]) -> dict[str,
     layer.setRenderer(QgsRuleBasedRenderer(root))
     layer.triggerRepaint()
 
-    count = sum(
-        1
-        for f in layer.getFeatures()
-        if (hasattr(f, "evaluate") and f.evaluate(expression))
-    )
+    # Count matched features using QgsExpression
+    expr = QgsExpression(expression)
+    ctx = QgsExpressionContext()
+    ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
+    count = 0
+    for feat in layer.getFeatures():
+        ctx.setFeature(feat)
+        if expr.evaluate(ctx):
+            count += 1
+
     refresh_canvas(iface)
 
     return {"ok": True, "layer_name": layer.name(), "color": color, "matched": count}
