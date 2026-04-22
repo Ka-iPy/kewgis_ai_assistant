@@ -16,6 +16,7 @@ from . import layer_tools   # noqa: F401
 from . import analysis_tools  # noqa: F401
 from . import style_tools  # noqa: F401
 from . import advanced_tools  # noqa: F401
+from . import processing_tools  # noqa: F401
 from . import arcgeek_tools  # noqa: F401
 from . import geoai_tools  # noqa: F401
 from . import osm_tools  # noqa: F401

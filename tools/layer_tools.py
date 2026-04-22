@@ -666,3 +666,171 @@ def _tool_delete_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     refresh_canvas(iface)
 
     return {"ok": True, "layer_name": layer_name}
+
+
+# ── qgis_add_layer_from_file ─────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_add_layer_from_file",
+    description=(
+        "Load a vector or raster layer from a file path and add it to the project. "
+        "Supported formats include Shapefile, GeoPackage, GeoJSON, GeoTIFF, etc."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "file_path": {
+                "type": "string",
+                "description": "Absolute path to the file (e.g. '/data/parcels.shp').",
+            },
+            "layer_name": {
+                "type": "string",
+                "description": "Optional display name. Defaults to the filename.",
+            },
+            "layer_type": {
+                "type": "string",
+                "enum": ["vector", "raster", "auto"],
+                "description": "Force vector/raster or auto-detect (default: auto).",
+            },
+        },
+        "required": ["file_path"],
+    },
+)
+def _tool_add_layer_from_file(iface, args: dict[str, Any]) -> dict[str, Any]:
+    import os
+
+    from qgis.core import QgsRasterLayer
+
+    file_path = str(args["file_path"]).strip()
+    if not os.path.isfile(file_path):
+        raise ValueError(f"File not found: {file_path!r}")
+
+    display_name = str(
+        args.get("layer_name") or os.path.splitext(os.path.basename(file_path))[0]
+    )
+    layer_type = str(args.get("layer_type", "auto")).lower()
+
+    layer = None
+
+    if layer_type in ("vector", "auto"):
+        layer = QgsVectorLayer(file_path, display_name, "ogr")
+        if layer.isValid():
+            QgsProject.instance().addMapLayer(layer)
+            refresh_canvas(iface)
+            return {
+                "ok": True,
+                "layer_name": layer.name(),
+                "type": "vector",
+                "features": layer.featureCount(),
+                "crs": layer.crs().authid(),
+            }
+        if layer_type == "vector":
+            raise ValueError(f"Could not load vector layer from {file_path!r}")
+
+    if layer_type in ("raster", "auto"):
+        layer = QgsRasterLayer(file_path, display_name)
+        if layer.isValid():
+            QgsProject.instance().addMapLayer(layer)
+            refresh_canvas(iface)
+            return {
+                "ok": True,
+                "layer_name": layer.name(),
+                "type": "raster",
+                "crs": layer.crs().authid(),
+            }
+        if layer_type == "raster":
+            raise ValueError(f"Could not load raster layer from {file_path!r}")
+
+    raise ValueError(
+        f"Could not load {file_path!r} as either vector or raster layer."
+    )
+
+
+# ── qgis_save_project ────────────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_save_project",
+    description=(
+        "Save the current QGIS project. If the project has never been saved, "
+        "you must provide a file_path. Otherwise it saves to the existing path."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "file_path": {
+                "type": "string",
+                "description": "Optional path to save to (e.g. '/data/my_project.qgz').",
+            },
+        },
+    },
+)
+def _tool_save_project(iface, args: dict[str, Any]) -> dict[str, Any]:
+    project = QgsProject.instance()
+    file_path = str(args.get("file_path", "")).strip()
+
+    if file_path:
+        ok = project.write(file_path)
+    else:
+        if not project.fileName():
+            raise ValueError(
+                "Project has never been saved. Please provide a file_path."
+            )
+        ok = project.write()
+
+    if not ok:
+        raise ValueError("Failed to save project.")
+
+    return {"ok": True, "path": project.fileName()}
+
+
+# ── qgis_set_map_extent ──────────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_set_map_extent",
+    description=(
+        "Set the map canvas extent (visible area) to specific coordinates. "
+        "Optionally specify a CRS for the coordinates (defaults to project CRS)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "xmin": {"type": "number"},
+            "ymin": {"type": "number"},
+            "xmax": {"type": "number"},
+            "ymax": {"type": "number"},
+            "crs": {
+                "type": "string",
+                "description": "CRS of the extent coords, e.g. 'EPSG:4326'. Default: project CRS.",
+            },
+        },
+        "required": ["xmin", "ymin", "xmax", "ymax"],
+    },
+)
+def _tool_set_map_extent(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsRectangle
+
+    if iface is None:
+        raise ValueError("iface not available")
+
+    xmin = float(args["xmin"])
+    ymin = float(args["ymin"])
+    xmax = float(args["xmax"])
+    ymax = float(args["ymax"])
+
+    rect = QgsRectangle(xmin, ymin, xmax, ymax)
+
+    crs_str = str(args.get("crs", "")).strip()
+    if crs_str:
+        src_crs = QgsCoordinateReferenceSystem(crs_str)
+        dst_crs = iface.mapCanvas().mapSettings().destinationCrs()
+        if src_crs.isValid() and src_crs != dst_crs:
+            xform = QgsCoordinateTransform(src_crs, dst_crs, QgsProject.instance())
+            rect = xform.transformBoundingBox(rect)
+
+    iface.mapCanvas().setExtent(rect)
+    refresh_canvas(iface)
+
+    return {"ok": True, "extent": {"xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax}}

@@ -232,3 +232,161 @@ def _tool_apply_rule_based_style(iface, args: dict[str, Any]) -> dict[str, Any]:
     refresh_canvas(iface)
 
     return {"ok": True}
+
+
+# ── qgis_apply_categorized_style ─────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_apply_categorized_style",
+    description=(
+        "Apply a categorized symbol renderer to a vector layer based on unique "
+        "values in a field. Optionally provide a color_map as {value: '#hex'}; "
+        "otherwise colors are auto-generated."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "field_name": {
+                "type": "string",
+                "description": "Field to categorize on.",
+            },
+            "color_map": {
+                "type": "object",
+                "description": "Optional mapping of {value: '#hex_color'}.",
+                "additionalProperties": {"type": "string"},
+            },
+        },
+        "required": ["layer_name", "field_name"],
+    },
+)
+def _tool_apply_categorized_style(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import QgsCategorizedSymbolRenderer, QgsRendererCategory
+
+    layer = require_vector_layer(args["layer_name"])
+    field_name = str(args["field_name"])
+    color_map = args.get("color_map", {})
+
+    # Collect unique values
+    idx = layer.fields().indexFromName(field_name)
+    if idx < 0:
+        raise ValueError(f"Field {field_name!r} not found on layer {layer.name()!r}")
+
+    unique_vals = sorted(
+        {feat.attribute(field_name) for feat in layer.getFeatures()
+         if feat.attribute(field_name) is not None},
+        key=lambda x: str(x),
+    )
+
+    # Build categories
+    categories = []
+    for i, val in enumerate(unique_vals):
+        sym = QgsSymbol.defaultSymbol(layer.geometryType())
+        hex_color = color_map.get(str(val))
+        if hex_color:
+            sym.setColor(QColor(hex_color))
+        else:
+            # Generate distinct colors using HSL
+            hue = int((360 / max(len(unique_vals), 1)) * i) % 360
+            sym.setColor(QColor.fromHsl(hue, 200, 140))
+        categories.append(QgsRendererCategory(val, sym, str(val)))
+
+    saved_renderer = layer.renderer().clone() if layer.renderer() else None
+    if saved_renderer:
+        tracker.push(revert_renderer, layer.name(), saved_renderer)
+
+    renderer = QgsCategorizedSymbolRenderer(field_name, categories)
+    layer.setRenderer(renderer)
+    layer.triggerRepaint()
+    refresh_canvas(iface)
+
+    return {"ok": True, "layer_name": layer.name(), "categories": len(categories)}
+
+
+# ── qgis_apply_graduated_style ───────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_apply_graduated_style",
+    description=(
+        "Apply a graduated symbol renderer to a vector layer based on a numeric field. "
+        "Supports classification modes: equal_interval, quantile, natural_breaks, std_dev."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "field_name": {
+                "type": "string",
+                "description": "Numeric field to classify on.",
+            },
+            "num_classes": {
+                "type": "integer",
+                "description": "Number of classes/bins (default 5).",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["equal_interval", "quantile", "natural_breaks", "std_dev"],
+                "description": "Classification mode (default: equal_interval).",
+            },
+            "color_ramp_name": {
+                "type": "string",
+                "description": "Name of a QGIS color ramp (e.g. 'Spectral', 'RdYlGn', 'Blues'). Default: 'Spectral'.",
+            },
+        },
+        "required": ["layer_name", "field_name"],
+    },
+)
+def _tool_apply_graduated_style(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import QgsGraduatedSymbolRenderer, QgsStyle
+
+    layer = require_vector_layer(args["layer_name"])
+    field_name = str(args["field_name"])
+    num_classes = int(args.get("num_classes", 5))
+    mode_str = str(args.get("mode", "equal_interval")).lower()
+    ramp_name = str(args.get("color_ramp_name", "Spectral"))
+
+    idx = layer.fields().indexFromName(field_name)
+    if idx < 0:
+        raise ValueError(f"Field {field_name!r} not found on layer {layer.name()!r}")
+
+    mode_map = {
+        "equal_interval": QgsGraduatedSymbolRenderer.EqualInterval,
+        "quantile": QgsGraduatedSymbolRenderer.Quantile,
+        "natural_breaks": QgsGraduatedSymbolRenderer.Jenks,
+        "std_dev": QgsGraduatedSymbolRenderer.StdDev,
+    }
+    mode = mode_map.get(mode_str, QgsGraduatedSymbolRenderer.EqualInterval)
+
+    renderer = QgsGraduatedSymbolRenderer()
+    renderer.setClassAttribute(field_name)
+    renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()))
+
+    # Get color ramp from QGIS style
+    style = QgsStyle.defaultStyle()
+    ramp = style.colorRamp(ramp_name)
+    if ramp is None:
+        # Fallback: try a few common names
+        for fallback in ("Spectral", "RdYlGn", "Blues", "Reds"):
+            ramp = style.colorRamp(fallback)
+            if ramp:
+                break
+    if ramp:
+        renderer.setSourceColorRamp(ramp)
+
+    saved_renderer = layer.renderer().clone() if layer.renderer() else None
+    if saved_renderer:
+        tracker.push(revert_renderer, layer.name(), saved_renderer)
+
+    layer.setRenderer(renderer)
+    renderer.updateClasses(layer, mode, num_classes)
+    layer.triggerRepaint()
+    refresh_canvas(iface)
+
+    return {
+        "ok": True,
+        "layer_name": layer.name(),
+        "classes": len(renderer.ranges()),
+        "mode": mode_str,
+    }

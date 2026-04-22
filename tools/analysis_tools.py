@@ -461,3 +461,177 @@ def _tool_select_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
         "layer_name": layer.name(),
         "selected": layer.selectedFeatureCount(),
     }
+
+
+# ── qgis_get_selected_features ───────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_get_selected_features",
+    description=(
+        "Return the attributes (and optionally WKT geometry) of the currently "
+        "selected features in a vector layer."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "include_geometry": {
+                "type": "boolean",
+                "description": "If true, include WKT geometry for each feature. Default: false.",
+            },
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_get_selected_features(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer = require_vector_layer(args["layer_name"])
+    include_geom = bool(args.get("include_geometry", False))
+
+    selected = layer.selectedFeatures()
+    if not selected:
+        return {"ok": True, "layer_name": layer.name(), "features": [], "count": 0}
+
+    field_names = [f.name() for f in layer.fields()]
+    features = []
+    for feat in selected:
+        entry: dict[str, Any] = {"fid": feat.id()}
+        for fn in field_names:
+            v = feat.attribute(fn)
+            entry[fn] = str(v)[:200] if v is not None else None
+        if include_geom and feat.hasGeometry():
+            entry["wkt"] = feat.geometry().asWkt()[:2000]
+        features.append(entry)
+
+    return {
+        "ok": True,
+        "layer_name": layer.name(),
+        "features": features,
+        "count": len(features),
+    }
+
+
+# ── qgis_clear_selection ─────────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_clear_selection",
+    description=(
+        "Clear the selection on a specific layer, or on ALL layers if no "
+        "layer_name is provided."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {
+                "type": "string",
+                "description": "Layer name. Omit to clear selection on all layers.",
+            },
+        },
+    },
+)
+def _tool_clear_selection(iface, args: dict[str, Any]) -> dict[str, Any]:
+    layer_name = str(args.get("layer_name", "")).strip()
+
+    if layer_name:
+        layer = require_vector_layer(layer_name)
+        layer.removeSelection()
+        refresh_canvas(iface)
+        return {"ok": True, "layer_name": layer.name()}
+
+    # Clear all layers
+    project = QgsProject.instance()
+    cleared = 0
+    for lyr in project.mapLayers().values():
+        if isinstance(lyr, QgsVectorLayer) and lyr.selectedFeatureCount() > 0:
+            lyr.removeSelection()
+            cleared += 1
+    refresh_canvas(iface)
+    return {"ok": True, "layers_cleared": cleared}
+
+
+# ── qgis_geometry_info ────────────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_geometry_info",
+    description=(
+        "Get geometry measurements (area, perimeter/length, centroid) for features "
+        "in a vector layer. Returns aggregate stats and per-feature details (up to limit). "
+        "Uses the layer's CRS units."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {"type": "string"},
+            "limit": {
+                "type": "integer",
+                "description": "Max features to return details for (default 20).",
+            },
+            "selected_only": {
+                "type": "boolean",
+                "description": "If true, only compute for selected features. Default: false.",
+            },
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_geometry_info(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import QgsDistanceArea, QgsWkbTypes
+
+    layer = require_vector_layer(args["layer_name"])
+    limit = int(args.get("limit", 20))
+    selected_only = bool(args.get("selected_only", False))
+
+    da = QgsDistanceArea()
+    da.setSourceCrs(layer.crs(), QgsProject.instance().transformContext())
+    da.setEllipsoid(QgsProject.instance().ellipsoid())
+
+    is_polygon = layer.geometryType() == QgsWkbTypes.PolygonGeometry
+    is_line = layer.geometryType() == QgsWkbTypes.LineGeometry
+
+    feats = layer.selectedFeatures() if selected_only else layer.getFeatures()
+    details = []
+    total_area = 0.0
+    total_length = 0.0
+
+    for i, feat in enumerate(feats):
+        if not feat.hasGeometry():
+            continue
+        geom = feat.geometry()
+
+        entry: dict[str, Any] = {"fid": feat.id()}
+        centroid = geom.centroid().asPoint()
+        entry["centroid_x"] = round(centroid.x(), 6)
+        entry["centroid_y"] = round(centroid.y(), 6)
+
+        if is_polygon:
+            area = da.measureArea(geom)
+            perim = da.measurePerimeter(geom)
+            entry["area"] = round(area, 4)
+            entry["perimeter"] = round(perim, 4)
+            total_area += area
+            total_length += perim
+        elif is_line:
+            length = da.measureLength(geom)
+            entry["length"] = round(length, 4)
+            total_length += length
+
+        if i < limit:
+            details.append(entry)
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "layer_name": layer.name(),
+        "crs": layer.crs().authid(),
+        "feature_count": len(details),
+        "features": details,
+    }
+
+    if is_polygon:
+        result["total_area"] = round(total_area, 4)
+        result["total_perimeter"] = round(total_length, 4)
+    elif is_line:
+        result["total_length"] = round(total_length, 4)
+
+    return result

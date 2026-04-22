@@ -4,7 +4,7 @@ import json
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtCore import Qt, QEvent, QTimer
+from qgis.PyQt.QtCore import QEvent, Qt, QTimer
 from qgis.PyQt.QtGui import QFont
 from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
@@ -19,8 +19,8 @@ from qgis.PyQt.QtWidgets import (
 
 from .ai_client import AiClientError, chat_completion
 from .context_builder import build_project_context
-from .tools import TOOLS, SIMPLE_MODE_TOOLS, execute_tool
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
+from .tools import SIMPLE_MODE_TOOLS, TOOLS, execute_tool
 
 _MAX_TOOL_ROUNDS = 12
 _MAX_CONTEXT_MESSAGES = 6
@@ -180,16 +180,17 @@ Use the SIMPLEST tool that achieves the task:
       → geoai_clear_gpu
 
 ═══ MANDATORY RULES ═══
-1. NEVER guess field names or layer names.  
+1. NEVER guess field names or layer names.
    Always confirm them from the context block or call qgis_get_layer_info first.
-2. For partial feature styling ALWAYS use qgis_style_features_by_expression —  
+2. For partial feature styling ALWAYS use qgis_style_features_by_expression —
    NEVER color the whole layer unless the user says so.
-3. Spatial / geometry info lives in GEOMETRY, not in attribute fields.  
-   Use QGIS expressions: y(centroid($geometry)) = latitude  
-                         x(centroid($geometry)) = longitude  
+3. Spatial / geometry info lives in GEOMETRY, not in attribute fields.
+   Use QGIS expressions: y(centroid($geometry)) = latitude
+                         x(centroid($geometry)) = longitude
    "northmost" means highest Y value.
 4. After tool calls, give a brief plain-language confirmation of what changed.
 5. CRS: use the map canvas CRS shown in the context block.
+6. Be as autonomous as possible. Do not keep nagging the user for questions. Any questions you have, you can use the web for optimal approach.
 
 ═══ GEOMETRY EXPRESSIONS (copy-paste these) ═══
   Northmost features  : y(centroid($geometry)) > aggregate('layer','max',y(centroid($geometry))) - 0.0005
@@ -237,7 +238,9 @@ COMMON PYQGIS PATTERNS:
 """
 
 
-def _build_system_prompt(include_context: bool, simple_mode: bool, include_samples: bool) -> str:
+def _build_system_prompt(
+    include_context: bool, simple_mode: bool, include_samples: bool
+) -> str:
     parts = [_BASE_SYSTEM_PROMPT]
 
     if not simple_mode:
@@ -252,9 +255,11 @@ def _build_system_prompt(include_context: bool, simple_mode: bool, include_sampl
 
     return "\n".join(parts)
 
+
 # ---------------------------------------------------------------------------
 # History sanitisation (Gemini compatibility)
 # ---------------------------------------------------------------------------
+
 
 def _sanitize_history(messages: list[dict]) -> list[dict]:
     """Return a clean copy of history messages safe for all providers.
@@ -288,6 +293,7 @@ def _sanitize_history(messages: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Dock widget
 # ---------------------------------------------------------------------------
+
 
 class AiAssistantDock(QgsDockWidget):
     def __init__(self, iface, parent=None):
@@ -346,20 +352,26 @@ class AiAssistantDock(QgsDockWidget):
         self._typing_anchor = _TYPING_ANCHOR
 
     def eventFilter(self, obj, event):
-        event_types = (getattr(QEvent, "KeyPress", None), getattr(QEvent.Type, "KeyPress", None) if hasattr(QEvent, "Type") else None)
-        if obj == self.input and event.type() in [t for t in event_types if t is not None]:
+        event_types = (
+            getattr(QEvent, "KeyPress", None),
+            getattr(QEvent.Type, "KeyPress", None) if hasattr(QEvent, "Type") else None,
+        )
+        if obj == self.input and event.type() in [
+            t for t in event_types if t is not None
+        ]:
             key = event.key()
             return_keys = (
-                getattr(Qt, "Key_Return", None), getattr(Qt, "Key_Enter", None),
+                getattr(Qt, "Key_Return", None),
+                getattr(Qt, "Key_Enter", None),
                 getattr(Qt.Key, "Key_Return", None) if hasattr(Qt, "Key") else None,
-                getattr(Qt.Key, "Key_Enter", None) if hasattr(Qt, "Key") else None
+                getattr(Qt.Key, "Key_Enter", None) if hasattr(Qt, "Key") else None,
             )
             is_return = key in [k for k in return_keys if k is not None]
-            
+
             shift_mod = getattr(Qt, "ShiftModifier", None)
             if shift_mod is None and hasattr(Qt, "KeyboardModifier"):
                 shift_mod = getattr(Qt.KeyboardModifier, "ShiftModifier", None)
-            
+
             has_shift = bool(event.modifiers() & shift_mod) if shift_mod else False
 
             if is_return and not has_shift:
@@ -424,12 +436,15 @@ class AiAssistantDock(QgsDockWidget):
         # Find and replace the indicator line in the HTML
         doc_html = self.log.toHtml()
         import re
+
         pattern = rf'(<p[^>]*id="{re.escape(self._typing_anchor)}"[^>]*>)(.*?)(</p>)'
         replacement = (
             rf'\1<b style="color:#757575">Assistant</b>  '
             rf'<span style="color:#9e9e9e; letter-spacing:2px">{dots}</span>\3'
         )
-        new_html, count = re.subn(pattern, replacement, doc_html, count=1, flags=re.DOTALL)
+        new_html, count = re.subn(
+            pattern, replacement, doc_html, count=1, flags=re.DOTALL
+        )
         if count:
             self.log.setHtml(new_html)
             # Scroll to bottom
@@ -441,6 +456,7 @@ class AiAssistantDock(QgsDockWidget):
         self._typing_timer.stop()
         doc_html = self.log.toHtml()
         import re
+
         pattern = rf'<p[^>]*id="{re.escape(self._typing_anchor)}"[^>]*>.*?</p>'
         new_html = re.sub(pattern, "", doc_html, count=1, flags=re.DOTALL)
         if new_html != doc_html:
@@ -466,7 +482,9 @@ class AiAssistantDock(QgsDockWidget):
         if not text:
             return
 
-        url, api_key, model, provider, include_ctx, simple_mode, include_samples = self._read_config()
+        url, api_key, model, provider, include_ctx, simple_mode, include_samples = (
+            self._read_config()
+        )
         if not url:
             QMessageBox.warning(
                 self,
@@ -498,8 +516,11 @@ class AiAssistantDock(QgsDockWidget):
         try:
             for _round in range(_MAX_TOOL_ROUNDS):
                 from qgis.PyQt.QtWidgets import QApplication
+
                 QApplication.processEvents()
-                result = chat_completion(url, api_key, model, messages, tools=active_tools, provider=provider)
+                result = chat_completion(
+                    url, api_key, model, messages, tools=active_tools, provider=provider
+                )
                 self._hide_typing()
 
                 messages.append(result.assistant_message)
