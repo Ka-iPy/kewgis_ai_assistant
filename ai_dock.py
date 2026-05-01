@@ -22,8 +22,8 @@ from .context_builder import build_project_context
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
 from .tools import SIMPLE_MODE_TOOLS, TOOLS, execute_tool
 
-_MAX_TOOL_ROUNDS = 12
-_MAX_CONTEXT_MESSAGES = 6
+_MAX_TOOL_ROUNDS = 1000
+_MAX_CONTEXT_MESSAGES = 20
 _MAX_TOOL_PAYLOAD = 2000
 AI_DOCK_INSTANCE = None
 
