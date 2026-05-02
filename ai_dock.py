@@ -417,14 +417,20 @@ class AiAssistantDock(QgsDockWidget):
     # ------------------------------------------------------------------
 
     def _append_log(self, who: str, text: str):
-        safe = html.escape(text)
         color = "#1565c0" if who == "You" else "#2e7d32"
         if who == "Tool":
             color = "#6a1b9a"
         if who == "Error":
             color = "#c62828"
         self.log.append(f'<p><b style="color:{color}">{html.escape(who)}</b></p>')
-        self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
+
+        if who == "Assistant":
+            from .markdown_renderer import markdown_to_html
+
+            self.log.append(f"{markdown_to_html(text)}<hr/>")
+        else:
+            safe = html.escape(text)
+            self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
 
     # --- Typing indicator helpers ------------------------------------
 
