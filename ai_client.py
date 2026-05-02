@@ -1,5 +1,6 @@
 import copy
 import json
+import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -55,6 +56,16 @@ def _http_post(url: str, headers: dict[str, str], data: bytes, timeout: int) -> 
                 "and billing details with your provider."
             ) from e
         raise AiClientError(f"HTTP {e.code}: {detail or e.reason}") from e
+    except (TimeoutError, socket.timeout) as e:
+        raise AiClientError(
+            "Request timed out — the API server took too long to respond. "
+            "This can happen with large conversations or when the server "
+            "is under heavy load. Please try again."
+        ) from e
+    except ConnectionError as e:
+        raise AiClientError(
+            f"Connection error — could not reach the API server: {e}"
+        ) from e
     except urllib.error.URLError as e:
         raise AiClientError(str(e.reason if hasattr(e, "reason") else e)) from e
 
