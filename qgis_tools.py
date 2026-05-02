@@ -1649,32 +1649,47 @@ def _tool_web_search(iface, args):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as res:
-            html = res.read().decode("utf-8", errors="replace")
+            page_html = res.read().decode("utf-8", errors="replace")
             results = []
 
-            # Extract titles
-            title_pattern = re.compile(r'<a[^>]*class="result__a"[^>]*>([^<]+)</a>')
+            # Extract title text AND href from result links
+            title_pattern = re.compile(
+                r'<a[^>]*class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>',
+                re.DOTALL,
+            )
             titles = [
-                (m.group(1).strip(), m.start()) for m in title_pattern.finditer(html)
+                (m.group(2).strip(), m.group(1).strip(), m.start())
+                for m in title_pattern.finditer(page_html)
             ]
 
             # Extract snippet descriptions
             snippet_pattern = re.compile(
-                r'class="result__snippet"[^>]*>([^<]+(?:<[^>]+>[^<]*)*)</a>'
+                r'class="result__snippet"[^>]*>(.*?)</a>',
+                re.DOTALL,
             )
-            for i, (title, pos) in enumerate(titles[:max_results]):
+            for title_html, raw_href, pos in titles[:max_results]:
                 # Find next snippet after this title
                 snippet = ""
-                for sm in snippet_pattern.finditer(html):
+                for sm in snippet_pattern.finditer(page_html):
                     if sm.start() > pos:
                         snippet = re.sub(r"<[^>]+>", " ", sm.group(1)).strip()
                         snippet = " ".join(snippet.split())[:200]
                         break
 
-                clean_title = re.sub(r"<[^>]+>", "", title).strip()
+                clean_title = re.sub(r"<[^>]+>", "", title_html).strip()
+
+                # Decode actual URL from DuckDuckGo redirect wrapper
+                link = ""
+                if raw_href:
+                    parsed_qs = urllib.parse.parse_qs(
+                        urllib.parse.urlparse(raw_href).query
+                    )
+                    uddg = parsed_qs.get("uddg", [])
+                    link = uddg[0] if uddg else raw_href
+
                 if clean_title:
                     results.append(
-                        {"title": clean_title, "link": "", "snippet": snippet}
+                        {"title": clean_title, "link": link, "snippet": snippet}
                     )
 
             return {"ok": True, "results": results}
