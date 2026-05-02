@@ -19,6 +19,7 @@ from . import advanced_tools  # noqa: F401
 from . import processing_tools  # noqa: F401
 from . import arcgeek_tools  # noqa: F401
 from . import geoai_tools  # noqa: F401
+from . import geo_api_tools  # noqa: F401
 from . import osm_tools  # noqa: F401
 from . import suitability_tools  # noqa: F401
 

@@ -117,6 +117,43 @@ class SettingsDialog(QDialog):
         capability_group = QGroupBox(self.tr("Model Capability"))
         capability_group.setLayout(capability_form)
 
+        # --- External API keys ---
+        self.sh_client_id_edit = QLineEdit()
+        self.sh_client_id_edit.setPlaceholderText(self.tr("Sentinel Hub OAuth2 Client ID"))
+        self.sh_client_secret_edit = QLineEdit()
+        self.sh_client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.sh_client_secret_edit.setPlaceholderText(self.tr("Sentinel Hub OAuth2 Client Secret"))
+        self.opentopo_key_edit = QLineEdit()
+        self.opentopo_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.opentopo_key_edit.setPlaceholderText(self.tr("portal.opentopography.org → API Key"))
+        self.cds_key_edit = QLineEdit()
+        self.cds_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.cds_key_edit.setPlaceholderText(self.tr("cds.climate.copernicus.eu → Personal Access Token"))
+        self.noaa_token_edit = QLineEdit()
+        self.noaa_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.noaa_token_edit.setPlaceholderText(self.tr("ncdc.noaa.gov/cdo-web/token"))
+        self.maptiler_key_edit = QLineEdit()
+        self.maptiler_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.maptiler_key_edit.setPlaceholderText(self.tr("cloud.maptiler.com → API Key"))
+
+        ext_form = QFormLayout()
+        ext_form.addRow(self.tr("Sentinel Hub Client ID:"), self.sh_client_id_edit)
+        ext_form.addRow(self.tr("Sentinel Hub Client Secret:"), self.sh_client_secret_edit)
+        ext_form.addRow(self.tr("OpenTopography API Key:"), self.opentopo_key_edit)
+        ext_form.addRow(self.tr("Copernicus CDS Token:"), self.cds_key_edit)
+        ext_form.addRow(self.tr("NOAA CDO Token:"), self.noaa_token_edit)
+        ext_form.addRow(self.tr("MapTiler API Key:"), self.maptiler_key_edit)
+
+        ext_hint = QLabel(self.tr(
+            "<i>Open-Meteo, NASA Earthdata search, IRI Data Library, and OSM tiles "
+            "work without any API key.</i>"
+        ))
+        ext_hint.setWordWrap(True)
+        ext_form.addRow(ext_hint)
+
+        ext_group = QGroupBox(self.tr("External API Keys"))
+        ext_group.setLayout(ext_form)
+
         # --- Buttons ---
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -128,6 +165,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(api_group)
         layout.addWidget(context_group)
         layout.addWidget(capability_group)
+        layout.addWidget(ext_group)
         layout.addWidget(buttons)
 
         self._load()
@@ -178,6 +216,12 @@ class SettingsDialog(QDialog):
         self.simple_mode_check.setChecked(
             self._settings.value("simple_mode", False, type=bool)
         )
+        self.sh_client_id_edit.setText(self._settings.value("sentinel_hub_client_id", "", str))
+        self.sh_client_secret_edit.setText(self._settings.value("sentinel_hub_client_secret", "", str))
+        self.opentopo_key_edit.setText(self._settings.value("opentopography_api_key", "", str))
+        self.cds_key_edit.setText(self._settings.value("copernicus_cds_key", "", str))
+        self.noaa_token_edit.setText(self._settings.value("noaa_cdo_token", "", str))
+        self.maptiler_key_edit.setText(self._settings.value("maptiler_api_key", "", str))
         self._settings.endGroup()
         # Set combo AFTER loading all fields so _on_provider_changed
         # doesn't overwrite the saved endpoint/model.
@@ -200,5 +244,11 @@ class SettingsDialog(QDialog):
         self._settings.setValue("include_context", self.context_check.isChecked())
         self._settings.setValue("include_samples", self.samples_check.isChecked())
         self._settings.setValue("simple_mode", self.simple_mode_check.isChecked())
+        self._settings.setValue("sentinel_hub_client_id", self.sh_client_id_edit.text())
+        self._settings.setValue("sentinel_hub_client_secret", self.sh_client_secret_edit.text())
+        self._settings.setValue("opentopography_api_key", self.opentopo_key_edit.text())
+        self._settings.setValue("copernicus_cds_key", self.cds_key_edit.text())
+        self._settings.setValue("noaa_cdo_token", self.noaa_token_edit.text())
+        self._settings.setValue("maptiler_api_key", self.maptiler_key_edit.text())
         self._settings.endGroup()
         self.accept()

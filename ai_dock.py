@@ -93,6 +93,18 @@ Use the SIMPLEST tool that achieves the task:
   • "refresh the map"     → qgis_refresh_map
   • "search the web for …"→ web_search
 
+  External Data (fetch from real APIs — no fake data!)
+  ────────────────────────────────────────────────────
+  • "download satellite imagery for this area"  → sentinel_hub_imagery  (needs API key)
+  • "search NASA datasets / find Landsat data"  → nasa_earthdata_search  (free)
+  • "download a DEM / elevation data"           → opentopography_dem  (needs API key)
+  • "weather forecast for this location"        → open_meteo_weather  (free, no key)
+  • "search climate datasets / ERA5"            → copernicus_cds_search  (needs API key)
+  • "browse IRI climate data"                   → iri_data_catalog  (free)
+  • "historical weather observations"           → noaa_climate_data  (needs token)
+  • "add a MapTiler basemap"                    → maptiler_add_basemap  (needs API key)
+  • "add an OSM / basemap / tile layer"         → add_xyz_tile_layer  (free)
+
   ArcGeek Calculator Tools  (use qgis_run_arcgeek_tool)
   ────────────────────────────────────────────────────────
   When the user asks about any of these topics, call qgis_run_arcgeek_tool
