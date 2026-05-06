@@ -160,7 +160,7 @@ class BasinAnalysisAlgorithm(QgsProcessingAlgorithm):
 
     def clip_dem_by_basin(self, dem_layer, basin_layer, context, feedback):
         from osgeo import gdal
-        gdal.UseExceptions()
+        # gdal.UseExceptions()
         _dem_path = dem_layer.dataProvider().dataSourceUri().split('|')[0]
         _mask_path = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'basin.gpkg')
         try:
@@ -191,7 +191,7 @@ class BasinAnalysisAlgorithm(QgsProcessingAlgorithm):
 
     def calculate_slope(self, dem_layer, context, feedback):
         from osgeo import gdal
-        gdal.UseExceptions()
+        # gdal.UseExceptions()
         input_path = dem_layer.dataProvider().dataSourceUri().split('|')[0]
         output_path = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'slope.tif')
         gdal.DEMProcessing(output_path, input_path, 'slope',

@@ -165,7 +165,7 @@ class GlobalCNCalculator(QgsProcessingAlgorithm):
         
         out_path = output if output != QgsProcessing.TEMPORARY_OUTPUT else \
             os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'landcover.tif')
-        gdal.UseExceptions()
+        # gdal.UseExceptions()
         gdal.Translate(out_path, vrt_path,
                        projWin=[extent.xMinimum(), extent.yMaximum(),
                                 extent.xMaximum(), extent.yMinimum()],
@@ -306,7 +306,7 @@ class GlobalCNCalculator(QgsProcessingAlgorithm):
         extent = lc.extent()
         pixel_size = lc.rasterUnitsPerPixelX()
         
-        gdal.UseExceptions()
+        # gdal.UseExceptions()
         aligned_output = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'aligned.tif')
         gdal.Warp(aligned_output, soil_raster,
                   srcSRS='EPSG:4326', dstSRS='EPSG:4326',

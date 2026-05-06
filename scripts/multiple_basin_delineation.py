@@ -422,7 +422,7 @@ class MultipleBasinDelineationAlgorithm(QgsProcessingAlgorithm):
         """Resample DEM to new cell size"""
         try:
             from osgeo import gdal
-            gdal.UseExceptions()
+            # gdal.UseExceptions()
             input_path = dem.dataProvider().dataSourceUri().split('|')[0]
             output_path = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'resampled.tif')
             gdal.Warp(output_path, input_path,

@@ -128,7 +128,7 @@ class WatershedAnalysisAlgorithm(QgsProcessingAlgorithm):
     def resample_dem(self, dem, new_cell_size, context, feedback):
         try:
             from osgeo import gdal
-            gdal.UseExceptions()
+            # gdal.UseExceptions()
 
             input_path = dem.dataProvider().dataSourceUri().split('|')[0]
             output_path = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'resampled.tif')

@@ -33,7 +33,7 @@ class DamFloodSimulationAlgorithm(QgsProcessingAlgorithm):
         if study_area and not study_area.isNull():
             feedback.pushInfo('Clipping DEM to specified study area...')
             from osgeo import gdal
-            gdal.UseExceptions()
+            # gdal.UseExceptions()
             _dem_path = original_dem.dataProvider().dataSourceUri().split('|')[0]
             _clip_path = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'clipped.tif')
             _nodata = original_dem.dataProvider().sourceNoDataValue(1)
