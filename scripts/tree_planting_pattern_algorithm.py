@@ -390,7 +390,7 @@ class TreePlantingPatternAlgorithm(QgsProcessingAlgorithm):
             temp_provider.addFeatures([temp_feature])
             
             from osgeo import gdal
-            gdal.UseExceptions()
+            # gdal.UseExceptions()
             _dem_path = dem_layer.dataProvider().dataSourceUri().split('|')[0]
             _mask_path = os.path.join(tempfile.mkdtemp(prefix='qgis_temp_'), 'clip_mask.gpkg')
             try:

@@ -591,7 +591,7 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
             # Convert ASCII to target format using GDAL Python bindings
             try:
                 from osgeo import gdal as _gdal
-                _gdal.UseExceptions()
+                _# gdal.UseExceptions()
                 _translate_opts = _gdal.TranslateOptions(
                     format='GTiff',
                     outputSRS=crs.toWkt(),
@@ -622,7 +622,7 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
                 # Convert error ASCII to target format
                 try:
                     from osgeo import gdal as _gdal
-                    _gdal.UseExceptions()
+                    _# gdal.UseExceptions()
                     _err_opts = _gdal.TranslateOptions(
                         format='GTiff',
                         outputSRS=crs.toWkt(),

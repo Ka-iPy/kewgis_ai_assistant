@@ -244,42 +244,48 @@ class GaiaAlphaPlugin:
             # Dependency installer was triggered instead of opening the dock
             return
 
-        # 2. Get or create the dock
-        if dock_key not in self._geoai_docks:
-            ensure_geoai_plugin_importable()
-            # Instantiate the specific dock widget based on the key
-            if dock_key == "moondream":
-                from geoai.dialogs.moondream import MoondreamDockWidget
-                self._geoai_docks[dock_key] = MoondreamDockWidget(self.iface, self.iface.mainWindow())
-            elif dock_key == "segmentation":
-                from geoai.dialogs.segmentation import SegmentationDockWidget
-                self._geoai_docks[dock_key] = SegmentationDockWidget(self.iface, self.iface.mainWindow())
-            elif dock_key == "instance_segmentation":
-                from geoai.dialogs.instance_segmentation import InstanceSegmentationDockWidget
-                self._geoai_docks[dock_key] = InstanceSegmentationDockWidget(self.iface, self.iface.mainWindow())
-            elif dock_key == "samgeo":
-                from geoai.dialogs.samgeo import SamgeoDockWidget
-                self._geoai_docks[dock_key] = SamgeoDockWidget(self.iface, self.iface.mainWindow())
-            elif dock_key == "deepforest":
-                from geoai.dialogs.deepforest_panel import DeepForestDockWidget
-                self._geoai_docks[dock_key] = DeepForestDockWidget(self.iface, self.iface.mainWindow())
-            elif dock_key == "water_segmentation":
-                from geoai.dialogs.water_segmentation import WaterSegmentationDockWidget
-                self._geoai_docks[dock_key] = WaterSegmentationDockWidget(self.iface, self.iface.mainWindow())
+        try:
+            # 2. Get or create the dock
+            if dock_key not in self._geoai_docks:
+                ensure_geoai_plugin_importable()
+                # Instantiate the specific dock widget based on the key
+                if dock_key == "moondream":
+                    from geoai.dialogs.moondream import MoondreamDockWidget
+                    self._geoai_docks[dock_key] = MoondreamDockWidget(self.iface, self.iface.mainWindow())
+                elif dock_key == "segmentation":
+                    from geoai.dialogs.segmentation import SegmentationDockWidget
+                    self._geoai_docks[dock_key] = SegmentationDockWidget(self.iface, self.iface.mainWindow())
+                elif dock_key == "instance_segmentation":
+                    from geoai.dialogs.instance_segmentation import InstanceSegmentationDockWidget
+                    self._geoai_docks[dock_key] = InstanceSegmentationDockWidget(self.iface, self.iface.mainWindow())
+                elif dock_key == "samgeo":
+                    from geoai.dialogs.samgeo import SamgeoDockWidget
+                    self._geoai_docks[dock_key] = SamgeoDockWidget(self.iface, self.iface.mainWindow())
+                elif dock_key == "deepforest":
+                    from geoai.dialogs.deepforest_panel import DeepForestDockWidget
+                    self._geoai_docks[dock_key] = DeepForestDockWidget(self.iface, self.iface.mainWindow())
+                elif dock_key == "water_segmentation":
+                    from geoai.dialogs.water_segmentation import WaterSegmentationDockWidget
+                    self._geoai_docks[dock_key] = WaterSegmentationDockWidget(self.iface, self.iface.mainWindow())
+                else:
+                    return
+
+                self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._geoai_docks[dock_key])
+                self._geoai_docks[dock_key].hide()
+
+            dock = self._geoai_docks[dock_key]
+
+            # 3. Toggle visibility
+            if dock.isVisible():
+                dock.hide()
             else:
-                return
-
-            self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._geoai_docks[dock_key])
-            self._geoai_docks[dock_key].hide()
-
-        dock = self._geoai_docks[dock_key]
-
-        # 3. Toggle visibility
-        if dock.isVisible():
-            dock.hide()
-        else:
-            dock.show()
-            dock.raise_()
+                dock.show()
+                dock.raise_()
+        except Exception as e:
+            from qgis.core import QgsMessageLog, Qgis
+            QgsMessageLog.logMessage(f"Failed to toggle {dock_key} panel: {str(e)}", "GAIA", Qgis.MessageLevel.Critical)
+            if self.iface:
+                self.iface.messageBar().pushMessage("Error", f"Failed to open {dock_key} panel: {str(e)}", level=Qgis.MessageLevel.Critical, duration=5)
 
     def _clear_geoai_gpu_memory(self):
         """Clear GPU memory gracefully by freeing unused cache and objects."""
