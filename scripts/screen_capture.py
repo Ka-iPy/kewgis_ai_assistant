@@ -1,9 +1,26 @@
 import os
-from qgis.PyQt.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QMessageBox, QFileDialog, QSpinBox
-from qgis.PyQt.QtCore import Qt
-from qgis.core import QgsProject, QgsMapSettings, QgsMapRendererSequentialJob, QgsRasterLayer, QgsCoordinateReferenceSystem
+from qgis.PyQt.QtWidgets import (
+    QDialog,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QMessageBox,
+    QFileDialog,
+    QSpinBox,
+)
+from qgis.PyQt.QtCore import Qt, QSize
+from qgis.core import (
+    QgsProject,
+    QgsMapSettings,
+    QgsMapRendererSequentialJob,
+    QgsRasterLayer,
+    QgsCoordinateReferenceSystem,
+)
 from qgis.gui import QgsMapCanvas
 from osgeo import gdal, osr
+
 
 class ScreenCaptureDialog(QDialog):
     def __init__(self, iface):
@@ -36,7 +53,9 @@ class ScreenCaptureDialog(QDialog):
         self.setLayout(self.layout)
 
     def browse_output_file(self):
-        file_name, _ = QFileDialog.getSaveFileName(self, "Save File", "", "GeoTIFF Files (*.tif)")
+        file_name, _ = QFileDialog.getSaveFileName(
+            self, "Save File", "", "GeoTIFF Files (*.tif)"
+        )
         if file_name:
             self.output_file.setText(file_name)
 
@@ -46,18 +65,20 @@ class ScreenCaptureDialog(QDialog):
             QMessageBox.warning(self, "Error", "Please specify an output file")
             return
 
-        if not output_file.lower().endswith('.tif'):
-            output_file += '.tif'
+        if not output_file.lower().endswith(".tif"):
+            output_file += ".tif"
 
         if os.path.exists(output_file):
-            QMessageBox.warning(self, "Error", "File already exists. Please choose a different name.")
+            QMessageBox.warning(
+                self, "Error", "File already exists. Please choose a different name."
+            )
             return
 
         zoom = self.zoom_factor.value()
 
         canvas = self.iface.mapCanvas()
         settings = canvas.mapSettings()
-        settings.setOutputSize(canvas.size() * zoom)
+        settings.setOutputSize(QSize(canvas.width() * zoom, canvas.height() * zoom))
         job = QgsMapRendererSequentialJob(settings)
         job.start()
         job.waitForFinished()
@@ -67,7 +88,7 @@ class ScreenCaptureDialog(QDialog):
         xres = extent.width() / (canvas.width() * zoom)
         yres = extent.height() / (canvas.height() * zoom)
 
-        driver = gdal.GetDriverByName('GTiff')
+        driver = gdal.GetDriverByName("GTiff")
         ds = driver.Create(output_file, image.width(), image.height(), 3, gdal.GDT_Byte)
 
         crs = canvas.mapSettings().destinationCrs()
@@ -82,13 +103,13 @@ class ScreenCaptureDialog(QDialog):
             byte_count = image.sizeInBytes()
         except AttributeError:
             byte_count = image.byteCount()
-        
+
         byte_array = image.bits().asstring(byte_count)
         for i in range(3):
-            band = ds.GetRasterBand(3-i)
+            band = ds.GetRasterBand(3 - i)
             band_array = bytearray(image.width() * image.height())
             for j in range(0, len(byte_array), 4):
-                band_array[j//4] = byte_array[j+i]
+                band_array[j // 4] = byte_array[j + i]
             band.WriteRaster(0, 0, image.width(), image.height(), bytes(band_array))
 
         ds = None
@@ -97,10 +118,17 @@ class ScreenCaptureDialog(QDialog):
         if layer.isValid():
             QgsProject.instance().addMapLayer(layer)
         else:
-            QMessageBox.warning(self, "Error", "Failed to add captured image to the view")
+            QMessageBox.warning(
+                self, "Error", "Failed to add captured image to the view"
+            )
 
-        QMessageBox.information(self, "Success", f"Screen capture saved as {output_file} and added to the view")
+        QMessageBox.information(
+            self,
+            "Success",
+            f"Screen capture saved as {output_file} and added to the view",
+        )
         self.close()
+
 
 def run_screen_capture(iface):
     dialog = ScreenCaptureDialog(iface)

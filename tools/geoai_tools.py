@@ -1,97 +1,182 @@
-"""AI tools for GeoAI deep learning panels.
+"""GeoAI tools — pure programmatic wrappers for AI-based geospatial analysis.
 
-Registers tools with the shared ``registry`` so the LLM chat assistant
-can open GeoAI panels and manage GPU memory via natural language.
+NO UI. NO dialogs. NO buttons. Only input -> output.
+
+Dependencies are auto-checked, installed, and retried.
+Basemaps are automatically exported to raster before processing.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from .registry import registry
 
-_PANEL_NAMES = {
-    "moondream": "Moondream VLM",
-    "segmentation": "Semantic Segmentation",
-    "instance_segmentation": "Instance Segmentation",
-    "samgeo": "Segment Anything",
-    "deepforest": "Tree Segmentation",
-    "water_segmentation": "Water Segmentation",
-}
+logger = logging.getLogger("geoai_tools")
 
 
 @registry.register(
-    name="geoai_open_panel",
+    name="geoai_segment",
     description=(
-        "Open (or toggle) one of the GeoAI deep learning panels embedded in QGIS. "
-        "These panels provide GPU-accelerated AI features for geospatial imagery.\n\n"
-        "Available panels:\n"
-        "  • deepforest: Tree crown detection & forest analysis (DeepForest)\n"
-        "  • water_segmentation: Water body detection (OmniWaterMask)\n"
-        "  • moondream: Vision-Language model — image captioning, querying, "
-        "object detection, and point localization\n"
-        "  • samgeo: Segment Anything (SAM, SAM2, SAM3) — interactive segmentation "
-        "with text, point, and box prompts\n"
-        "  • segmentation: Semantic segmentation — train & run U-Net, DeepLabV3+, "
-        "FPN, PSPNet, etc.\n"
-        "  • instance_segmentation: Instance segmentation — Mask R-CNN training & "
-        "inference\n\n"
-        "On first use, a dependency installer will appear to download PyTorch "
-        "and other required packages (~2 GB)."
+        "Segment features from a raster layer using AI. "
+        "Supports SAM/SAM2/SAM3 (interactive segmentation), "
+        "semantic segmentation (U-Net, DeepLabV3+), and instance segmentation (Mask R-CNN). "
+        "Automatically handles basemap layers by exporting canvas to raster first. "
+        "Auto-installs missing dependencies with retry. "
+        "Returns a new vector layer with segmented features."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "panel": {
+            "layer_name": {
                 "type": "string",
-                "enum": list(_PANEL_NAMES.keys()),
-                "description": "Panel key to open.",
+                "description": "Name of the input layer in QGIS.",
+            },
+            "model": {
+                "type": "string",
+                "enum": ["samgeo", "segmentation", "instance_segmentation"],
+                "description": "Segmentation model to use. Default: samgeo.",
+            },
+            "output_name": {
+                "type": "string",
+                "description": "Optional name for the output layer.",
             },
         },
-        "required": ["panel"],
+        "required": ["layer_name"],
     },
 )
-def _tool_open_geoai_panel(iface, args: dict[str, Any]) -> dict[str, Any]:
-    panel_key = str(args.get("panel", "")).strip()
-    if panel_key not in _PANEL_NAMES:
-        available = ", ".join(sorted(_PANEL_NAMES.keys()))
-        raise ValueError(
-            f"Unknown panel key: {panel_key!r}. Available: {available}"
-        )
+def _tool_geoai_segment(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from ..geoai_core import geoai_segment_layer
 
-    # Access the plugin instance to call the toggle method.
-    from ..ai_dock import AI_DOCK_INSTANCE
+    logger.info(f"[GeoAI Tool] geoai_segment called: {args}")
 
-    if AI_DOCK_INSTANCE is None:
-        return {"ok": False, "error": "AI dock not initialised."}
+    layer_name = str(args["layer_name"]).strip()
+    model = str(args.get("model", "samgeo")).strip()
+    output_name = args.get("output_name")
 
-    # The plugin instance is stored on the dock's parent hierarchy or
-    # we can reach the toggle method via the plugin class.
-    # We need to find the GaiaAlphaPlugin instance.
-    try:
-        from qgis.utils import plugins
+    result = geoai_segment_layer(layer_name, model=model, output_name=output_name)
 
-        plugin = None
-        for p in plugins.values():
-            if hasattr(p, "_toggle_geoai_dock"):
-                plugin = p
-                break
+    logger.info(f"[GeoAI Tool] geoai_segment result: {result.get('status', 'unknown')}")
+    return result
 
-        if plugin is None:
-            return {
-                "ok": False,
-                "error": "Could not find GAIA plugin instance.",
-            }
 
-        plugin._toggle_geoai_dock(panel_key)
-        return {
-            "ok": True,
-            "panel": panel_key,
-            "message": f"Toggled {_PANEL_NAMES[panel_key]} panel.",
-        }
+@registry.register(
+    name="geoai_detect_trees",
+    description=(
+        "Detect tree crowns in a raster layer using the DeepForest model. "
+        "Automatically handles basemap layers by exporting canvas to raster first. "
+        "If DeepForest is unavailable, automatically falls back to SAM segmentation. "
+        "Auto-installs missing dependencies with retry. "
+        "Returns a vector layer with tree locations as points."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {
+                "type": "string",
+                "description": "Name of the input raster layer.",
+            },
+            "output_name": {
+                "type": "string",
+                "description": "Optional name for the output layer.",
+            },
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_geoai_detect_trees(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from ..geoai_core import detect_trees_pipeline
 
-    except Exception as e:
-        return {"ok": False, "panel": panel_key, "error": str(e)}
+    logger.info(f"[GeoAI Tool] geoai_detect_trees called: {args}")
+
+    layer_name = str(args["layer_name"]).strip()
+    output_name = args.get("output_name")
+
+    result = detect_trees_pipeline(layer_name, output_name=output_name)
+
+    logger.info(
+        f"[GeoAI Tool] geoai_detect_trees result: {result.get('status', 'unknown')}"
+    )
+    return result
+
+
+@registry.register(
+    name="geoai_detect_water",
+    description=(
+        "Detect water bodies in a raster layer using OmniWaterMask. "
+        "Automatically handles basemap layers by exporting canvas to raster first. "
+        "Auto-installs missing dependencies with retry. "
+        "Returns a vector layer with water body polygons."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {
+                "type": "string",
+                "description": "Name of the input raster layer.",
+            },
+            "output_name": {
+                "type": "string",
+                "description": "Optional name for the output layer.",
+            },
+        },
+        "required": ["layer_name"],
+    },
+)
+def _tool_geoai_detect_water(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from ..geoai_core import geoai_detect_water as _detect
+
+    logger.info(f"[GeoAI Tool] geoai_detect_water called: {args}")
+
+    layer_name = str(args["layer_name"]).strip()
+    output_name = args.get("output_name")
+
+    result = _detect(layer_name, output_name=output_name)
+
+    logger.info(
+        f"[GeoAI Tool] geoai_detect_water result: {result.get('status', 'unknown')}"
+    )
+    return result
+
+
+@registry.register(
+    name="geoai_vlm_query",
+    description=(
+        "Query a raster layer using the Moondream Vision-Language Model (VLM). "
+        "Ask questions about the image content, describe features, or detect objects. "
+        "Automatically handles basemap layers by exporting canvas to raster first. "
+        "Returns a text response describing what the model sees."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "layer_name": {
+                "type": "string",
+                "description": "Name of the raster layer to analyze.",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "Text prompt or question about the image.",
+            },
+        },
+        "required": ["layer_name", "prompt"],
+    },
+)
+def _tool_geoai_vlm_query(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from ..geoai_core import geoai_vlm_query as _query
+
+    logger.info(f"[GeoAI Tool] geoai_vlm_query called: layer={args.get('layer_name')}")
+
+    layer_name = str(args["layer_name"]).strip()
+    prompt = str(args["prompt"]).strip()
+
+    result = _query(layer_name, prompt)
+
+    logger.info(
+        f"[GeoAI Tool] geoai_vlm_query result: {result.get('status', 'unknown')}"
+    )
+    return result
 
 
 @registry.register(
@@ -105,24 +190,14 @@ def _tool_open_geoai_panel(iface, args: dict[str, Any]) -> dict[str, Any]:
         "properties": {},
     },
 )
-def _tool_clear_gpu(iface, args: dict[str, Any]) -> dict[str, Any]:
-    try:
-        from qgis.utils import plugins
+def _tool_geoai_clear_gpu(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from ..geoai_core import geoai_clear_gpu as _clear
 
-        plugin = None
-        for p in plugins.values():
-            if hasattr(p, "_clear_geoai_gpu_memory"):
-                plugin = p
-                break
+    logger.info("[GeoAI Tool] geoai_clear_gpu called")
 
-        if plugin is None:
-            return {
-                "ok": False,
-                "error": "Could not find GAIA plugin instance.",
-            }
+    result = _clear()
 
-        plugin._clear_geoai_gpu_memory()
-        return {"ok": True, "message": "GPU memory cleared."}
-
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    logger.info(
+        f"[GeoAI Tool] geoai_clear_gpu result: {result.get('status', 'unknown')}"
+    )
+    return result
