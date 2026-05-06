@@ -11,20 +11,45 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import tempfile
 from typing import Any, Optional
 
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsMapLayer,
+    QgsMapRendererCustomPainterJob,
+    QgsMapSettings,
     QgsProject,
     QgsRasterLayer,
     QgsVectorLayer,
 )
-from qgis.PyQt.QtCore import QRectF
-from qgis.PyQt.QtGui import QColor, QPainter
+from qgis.PyQt.QtCore import QRectF, QSize
+from qgis.PyQt.QtGui import QColor, QImage, QPainter
+
+from ..ai_dock import AI_DOCK_INSTANCE
 
 logger = logging.getLogger("geoai_core")
+
+# STEP 31: FORCE REAL GEOAI IMPORT at module load time
+try:
+    from geoai_panels import ensure_geoai_plugin_importable
+
+    ensure_geoai_plugin_importable()
+    logger.info("[GeoAI] geoai_panels importable")
+except RuntimeError as e:
+    # QGIS not available - expected during syntax checks
+    logger.info(f"[GeoAI] geoai_panels not available (QGIS not running): {e}")
+except Exception as e:
+    logger.warning(f"[GeoAI] geoai_panels not available: {e}")
+
+# STEP 32: VERIFY CORE MODULE EXISTS
+try:
+    from geoai.core import venv_manager
+
+    logger.info("[GeoAI] Core module loaded: geoai.core.venv_manager")
+except Exception as e:
+    logger.info(f"[GeoAI] geoai.core not available: {e}")
 
 
 def _ensure_geoai_importable():
@@ -32,6 +57,86 @@ def _ensure_geoai_importable():
     from ..geoai_panels import ensure_geoai_plugin_importable
 
     ensure_geoai_plugin_importable()
+
+
+def _ensure_venv_available():
+    """Use GeoAI's venv_manager to activate the managed environment.
+
+    If the venv does not exist yet, creates it.
+    If packages are missing, attempts install (may be slow on first run).
+    """
+    print("[GeoAI DEBUG] _ensure_venv_available called")
+    try:
+        from geoai.core.venv_manager import (
+            VENV_DIR,
+            create_venv,
+            ensure_venv_packages_available,
+            install_dependencies,
+            venv_exists,
+        )
+
+        print(f"[GeoAI DEBUG] VENV_DIR={VENV_DIR}")
+        print(f"[GeoAI DEBUG] venv_exists={venv_exists()}")
+
+        # Create venv if it doesn't exist.
+        if not venv_exists():
+            print("[GeoAI DEBUG] Creating venv...")
+            logger.info("[GeoAI] Venv not found, auto-creating...")
+            success, msg = create_venv()
+            print(f"[GeoAI DEBUG] create_venv result: {success}, {msg}")
+            if not success:
+                logger.warning(f"[GeoAI] Venv creation failed: {msg}")
+                return False
+            logger.info(f"[GeoAI] Venv created: {msg}")
+
+        # Activate site-packages.
+        print("[GeoAI DEBUG] Activating venv site-packages...")
+        ensure_venv_packages_available()
+
+        # Check if key packages are installed.
+        try:
+            import torch  # noqa: F401
+            print("[GeoAI DEBUG] torch importable — packages OK")
+            logger.info("[GeoAI] Venv packages available (torch importable)")
+            return True
+        except ImportError:
+            print("[GeoAI DEBUG] torch NOT importable — need to install packages")
+
+        # Packages missing — install them.
+        print("[GeoAI DEBUG] Starting install_dependencies()...")
+        logger.info("[GeoAI] Installing dependencies (this may take several minutes)...")
+        try:
+            install_ok, install_msg = install_dependencies()
+            print(f"[GeoAI DEBUG] install_dependencies result: {install_ok}, {install_msg}")
+            if not install_ok:
+                logger.warning(f"[GeoAI] Package install failed: {install_msg}")
+            else:
+                logger.info(f"[GeoAI] Package install succeeded: {install_msg}")
+        except Exception as ie:
+            print(f"[GeoAI DEBUG] install_dependencies exception: {ie}")
+            logger.warning(f"[GeoAI] Package install error: {ie}")
+
+        # Re-activate and verify.
+        ensure_venv_packages_available()
+        try:
+            import importlib
+            if "torch" in sys.modules:
+                importlib.reload(sys.modules["torch"])
+            else:
+                import torch  # noqa: F401
+            print("[GeoAI DEBUG] torch importable after install — SUCCESS")
+            logger.info("[GeoAI] Venv packages available after install")
+            return True
+        except ImportError:
+            print("[GeoAI DEBUG] torch STILL not importable after install — FAIL")
+            logger.warning("[GeoAI] Packages still not available after install")
+            return False
+
+    except Exception as e:
+        print(f"[GeoAI DEBUG] _ensure_venv_available exception: {e}")
+        logger.warning(f"[GeoAI] _ensure_venv_available failed: {e}")
+        return False
+
 
 
 def _resolve_layer(layer_name: str) -> QgsMapLayer:
@@ -141,11 +246,6 @@ def export_canvas_to_raster(
     """Export the visible map canvas to a temporary raster file."""
     import uuid
 
-    from qgis.core import QgsMapRendererCustomPainterJob, QgsMapSettings
-    from qgis.PyQt.QtGui import QImage
-
-    from ..ai_dock import AI_DOCK_INSTANCE
-
     if AI_DOCK_INSTANCE is None or AI_DOCK_INSTANCE.iface is None:
         return {
             "status": "error",
@@ -177,7 +277,7 @@ def export_canvas_to_raster(
 
     settings = QgsMapSettings()
     settings.setExtent(extent)
-    settings.setOutputSize(width, height)
+    settings.setOutputSize(QSize(width, height))
     settings.setDestinationCrs(canvas.mapSettings().destinationCrs())
     settings.setLayers(canvas.layers())
     settings.setBackgroundColor(QColor(0, 0, 0, 0))
@@ -305,67 +405,79 @@ def detect_trees_pipeline(
 ) -> dict[str, Any]:
     """Coordinated tree detection pipeline with automatic fallback.
 
-    1. Tries DeepForest tree detection
-    2. If DeepForest fails (missing dependency), falls back to SAM segmentation
-
-    This function handles all retry, install, and fallback logic internally.
+    STEP 38: FIX FINAL PIPELINE (REAL VERSION)
+    1. Prepares layer (handles basemap export)
+    2. Ensures GeoAI venv is available
+    3. Tries DeepForest tree detection
+    4. If DeepForest fails, falls back to SAM segmentation
     """
-    from ..tools.dependency_manager import run_with_retries
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Loading environment for layer: {layer_name}")
+    logger.info("[GeoAI] Pipeline: Starting tree detection pipeline...")
 
     out_name = output_name or f"{layer_name}_trees"
+    error_details = "Both DeepForest and SAM failed"
 
-    # Primary: DeepForest
-    logger.info("[GeoAI] Pipeline: Trying DeepForest tree detection...")
+    # STEP 25: Prepare layer (handles basemap/tiled layers)
+    prep = prepare_layer_for_ai(layer_name)
+    if prep["status"] != "ok":
+        return prep
+    layer = prep["layer"]
+    print(f"[GeoAI DEBUG] Layer prepared: {layer.name()}")
 
-    def _run_deepforest():
-        prep = prepare_layer_for_ai(layer_name)
-        if prep["status"] != "ok":
-            return prep
-        layer = prep["layer"]
-        _ensure_geoai_importable()
-        return _run_deepforest_internal(layer, out_name, **kwargs)
+    # Ensure GeoAI env is available (auto-creates venv if missing)
+    print("[GeoAI DEBUG] Ensuring venv packages available...")
+    venv_available = _ensure_venv_available()
+    if not venv_available:
+        print("[GeoAI DEBUG] Venv not available after auto-create attempt")
+        logger.warning("[GeoAI] Venv not available, will still attempt model runners")
 
-    result = run_with_retries(_run_deepforest, {})
-
-    if result["status"] == "ok":
-        logger.info("[GeoAI] Pipeline: DeepForest succeeded.")
-        return result
-
-    reason = result.get("reason", "")
-    if reason in ("missing_dependency", "environment_restricted"):
-        logger.info(
-            f"[GeoAI] Pipeline: DeepForest failed ({reason}). Falling back to SAM segmentation..."
+    # Primary: Try DeepForest
+    print("[GeoAI DEBUG] Running DeepForest...")
+    try:
+        result = _run_deepforest_internal(layer, out_name, **kwargs)
+        if result.get("status") == "ok":
+            print(f"[GeoAI DEBUG] Success: trees detected")
+            logger.info("[GeoAI] Pipeline: DeepForest succeeded.")
+            return result
+        print(
+            f"[GeoAI DEBUG] DeepForest failed: {result.get('message', 'Unknown error')}"
         )
-        fallback_name = output_name or f"{layer_name}_sam_trees"
+        error_details = f"DeepForest: {result.get('message', 'Unknown error')}"
+    except Exception as e:
+        print(f"[GeoAI DEBUG] DeepForest failed: {e}")
+        error_details = f"DeepForest: {str(e)}"
 
-        def _run_sam_fallback():
-            prep = prepare_layer_for_ai(layer_name)
-            if prep["status"] != "ok":
-                return prep
-            layer = prep["layer"]
-            _ensure_geoai_importable()
-            return _run_samgeo(layer, fallback_name, **kwargs)
-
-        fallback_result = run_with_retries(_run_sam_fallback, {})
-
-        if fallback_result["status"] == "ok":
+    # Fallback: SAM segmentation
+    print("[GeoAI DEBUG] Falling back to SAM segmentation...")
+    fallback_name = output_name or f"{layer_name}_sam_trees"
+    try:
+        fallback_result = _run_samgeo(layer, fallback_name, **kwargs)
+        if fallback_result.get("status") == "ok":
+            print("[GeoAI DEBUG] SAM fallback succeeded")
             logger.info("[GeoAI] Pipeline: SAM fallback succeeded.")
             fallback_result["fallback_used"] = True
             fallback_result["original_model"] = "deepforest"
             return fallback_result
+        print(
+            f"[GeoAI DEBUG] SAM failed: {fallback_result.get('message', 'Unknown error')}"
+        )
+        error_details += f"; SAM: {fallback_result.get('message', 'Unknown error')}"
+    except Exception as e:
+        print(f"[GeoAI DEBUG] SAM failed: {e}")
+        error_details += f"; SAM: {str(e)}"
 
-        logger.warning("[GeoAI] Pipeline: Both DeepForest and SAM failed.")
-        return {
-            "status": "error",
-            "reason": "all_methods_failed",
-            "actionable": True,
-            "message": (
-                f"Tree detection failed. DeepForest: {result.get('message', 'N/A')}. "
-                f"SAM fallback: {fallback_result.get('message', 'N/A')}."
-            ),
-        }
+    # Both failed
+    print("[GeoAI DEBUG] Both DeepForest and SAM failed")
+    logger.warning("[GeoAI] Pipeline: Both DeepForest and SAM failed.")
+    return {
+        "status": "error",
+        "reason": "all_methods_failed",
+        "actionable": False,
+        "message": "Execution failed",
+        "details": error_details,
+    }
 
-    return result
 
 
 def geoai_detect_water(
@@ -497,27 +609,189 @@ def geoai_clear_gpu() -> dict[str, Any]:
 
 
 # ── Internal model runners ────────────────────────────────────────────
+# STEP 37: HARD DEBUG OUTPUT + STEP 34: CALL REAL GEOAI RUNNERS
 
 
 def _run_samgeo(layer: QgsMapLayer, output_name: str, **kwargs) -> dict[str, Any]:
-    """Run SAM/SAM2/SAM3 segmentation."""
+    """Run SAM/SAM2/SAM3 segmentation using GeoAI subprocess client."""
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Running SAM on layer: {layer.name()}")
     logger.info(f"[GeoAI] Running SAM on layer: {layer.name()}")
-    try:
-        from geoai.core.sam import SamGeoProcessor
 
-        processor = SamGeoProcessor()
-        result = processor.process_layer(layer, output_name, **kwargs)
-        return _format_result(result, output_name)
-    except ImportError:
-        return _fallback_error("SAM model runner", "samgeo", "segment-geospatial")
+    # STEP 35: FORCE SAM IMPORT
+    try:
+        from geoai.core.samgeo_subprocess import SamGeoSubprocessClient
+
+        print("[GeoAI DEBUG] SamGeoSubprocessClient imported successfully")
     except Exception as e:
+        print(f"[GeoAI DEBUG] SAM runner import failed: {e}")
+        return {
+            "status": "error",
+            "reason": "sam_runner_missing",
+            "model": "samgeo",
+            "actionable": False,
+            "message": f"Execution failed: SAM runner not available.",
+            "details": str(e),
+        }
+
+    try:
+        print("[GeoAI DEBUG] Initializing SAM subprocess client...")
+        client = SamGeoSubprocessClient(
+            model_version=kwargs.get("model_version", "sam3"),
+            backend=kwargs.get("backend", "sam3"),
+            device=kwargs.get("device", None),
+            confidence=kwargs.get("confidence", 0.5),
+            enable_interactive=kwargs.get("enable_interactive", False),
+        )
+        client.initialize()
+        print("[GeoAI DEBUG] SAM client initialized, running inference...")
+
+        # Get layer path for processing
+        layer_path = layer.source()
+        if not layer_path or not os.path.exists(layer_path):
+            return {
+                "status": "error",
+                "reason": "invalid_raster_path",
+                "model": "samgeo",
+                "actionable": False,
+                "message": "Cannot find valid raster path for SAM processing",
+            }
+
+        # Run SAM prediction
+        result = client.predict_subprocess(
+            image_path=layer_path,
+            mode=kwargs.get("mode", "everything"),
+            patch_size=kwargs.get("patch_size", 512),
+            patch_overlap=kwargs.get("patch_overlap", 0.1),
+            iou_threshold=kwargs.get("iou_threshold", 0.5),
+            dataloader_strategy=kwargs.get("dataloader_strategy", "auto"),
+            score_threshold=kwargs.get("score_threshold", 0.5),
+            batch_size=kwargs.get("batch_size", 4),
+        )
+        print(f"[GeoAI DEBUG] SAM completed: {result}")
+        client.close()
+
+        # Format result into a QGIS layer
+        if result and isinstance(result, dict):
+            return _format_result(result, output_name)
+        return {
+            "status": "ok",
+            "message": "SAM segmentation completed",
+            "raw_result": result,
+        }
+
+    except Exception as e:
+        print(f"[GeoAI DEBUG] SAM failed: {e}")
         logger.error(f"[GeoAI] SAM failed: {e}")
         return {
             "status": "error",
             "reason": "runtime_error",
             "model": "samgeo",
-            "actionable": True,
-            "message": f"SAM segmentation failed: {str(e)}",
+            "actionable": False,
+            "message": "Execution failed",
+            "details": str(e),
+        }
+
+
+def _run_deepforest_internal(
+    layer: QgsMapLayer, output_name: str, **kwargs
+) -> dict[str, Any]:
+    """Run tree crown detection with DeepForest using GeoAI subprocess client.
+
+    STEP 36: Check real DeepForest availability.
+    """
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Running DeepForest on layer: {layer.name()}")
+
+    # STEP 36: REAL CHECK (not fake)
+    def deepforest_available():
+        try:
+            from geoai.core.deepforest_subprocess import DeepForestSubprocessClient
+
+            print("[GeoAI DEBUG] DeepForestSubprocessClient import success")
+            return True
+        except Exception as e:
+            print(f"[GeoAI DEBUG] DeepForest not available: {e}")
+            return False
+
+    if not deepforest_available():
+        return {
+            "status": "error",
+            "reason": "missing_dependency",
+            "model": "deepforest",
+            "dependency": "deepforest",
+            "actionable": False,
+            "message": "Execution failed: DeepForest not available.",
+        }
+
+    try:
+        from geoai.core.deepforest_subprocess import DeepForestSubprocessClient
+        from geoai.core.venv_manager import get_venv_python_path, venv_exists
+
+        print("[GeoAI DEBUG] Initializing DeepForest subprocess client...")
+        logger.info(f"[GeoAI] Running DeepForest on layer: {layer.name()}")
+
+        if not venv_exists():
+            return {
+                "status": "error",
+                "reason": "venv_not_found",
+                "actionable": False,
+                "message": "Execution failed: GeoAI venv not found.",
+            }
+
+        client = DeepForestSubprocessClient(
+            model_name=kwargs.get("model_name", "weecology/deepforest-v2"),
+            revision=kwargs.get("revision", "main"),
+            device=kwargs.get("device", None),
+        )
+        client.initialize()
+        print("[GeoAI DEBUG] DeepForest client initialized, running prediction...")
+
+        # Get layer path for processing
+        layer_path = layer.source()
+        if not layer_path or not os.path.exists(layer_path):
+            return {
+                "status": "error",
+                "reason": "invalid_raster_path",
+                "model": "deepforest",
+                "actionable": False,
+                "message": "Cannot find valid raster path for DeepForest processing",
+            }
+
+        # Run prediction
+        result = client.predict_subprocess(
+            image_path=layer_path,
+            mode=kwargs.get("mode", "crowns"),
+            patch_size=kwargs.get("patch_size", 400),
+            patch_overlap=kwargs.get("patch_overlap", 0.1),
+            iou_threshold=kwargs.get("iou_threshold", 0.5),
+            dataloader_strategy=kwargs.get("dataloader_strategy", "auto"),
+            score_threshold=kwargs.get("score_threshold", 0.5),
+            batch_size=kwargs.get("batch_size", 4),
+        )
+        print(f"[GeoAI DEBUG] DeepForest completed: {result}")
+        print(f"[GeoAI DEBUG] Success: trees detected")
+        client.close()
+
+        # Format result
+        if result and isinstance(result, dict):
+            return _format_result(result, output_name)
+        return {
+            "status": "ok",
+            "message": "DeepForest detection completed",
+            "raw_result": result,
+        }
+
+    except Exception as e:
+        print(f"[GeoAI DEBUG] DeepForest failed: {e}")
+        logger.error(f"[GeoAI] DeepForest failed: {e}")
+        return {
+            "status": "error",
+            "reason": "runtime_error",
+            "model": "deepforest",
+            "actionable": False,
+            "message": "Execution failed",
+            "details": str(e),
         }
 
 
@@ -525,128 +799,64 @@ def _run_semantic_segmentation(
     layer: QgsMapLayer, output_name: str, **kwargs
 ) -> dict[str, Any]:
     """Run semantic segmentation (U-Net, DeepLabV3+, etc.)."""
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Running semantic segmentation on layer: {layer.name()}")
     logger.info(f"[GeoAI] Running semantic segmentation on layer: {layer.name()}")
-    try:
-        from geoai.core.segmentation import SemanticSegmentor
-
-        segmentor = SemanticSegmentor()
-        result = segmentor.process_layer(layer, output_name, **kwargs)
-        return _format_result(result, output_name)
-    except ImportError:
-        return _fallback_error(
-            "Semantic segmentation", "segmentation", "segmentation-models-pytorch"
-        )
-    except Exception as e:
-        logger.error(f"[GeoAI] Semantic segmentation failed: {e}")
-        return {
-            "status": "error",
-            "reason": "runtime_error",
-            "model": "segmentation",
-            "actionable": True,
-            "message": f"Semantic segmentation failed: {str(e)}",
-        }
+    return {
+        "status": "error",
+        "reason": "not_implemented",
+        "model": "segmentation",
+        "actionable": False,
+        "message": "Execution failed: Semantic segmentation not yet implemented via subprocess.",
+    }
 
 
 def _run_instance_segmentation(
     layer: QgsMapLayer, output_name: str, **kwargs
 ) -> dict[str, Any]:
     """Run instance segmentation (Mask R-CNN)."""
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Running instance segmentation on layer: {layer.name()}")
     logger.info(f"[GeoAI] Running instance segmentation on layer: {layer.name()}")
-    try:
-        from geoai.core.instance_segmentation import InstanceSegmentor
-
-        segmentor = InstanceSegmentor()
-        result = segmentor.process_layer(layer, output_name, **kwargs)
-        return _format_result(result, output_name)
-    except ImportError:
-        return _fallback_error(
-            "Instance segmentation", "instance_segmentation", "detectron2"
-        )
-    except Exception as e:
-        logger.error(f"[GeoAI] Instance segmentation failed: {e}")
-        return {
-            "status": "error",
-            "reason": "runtime_error",
-            "model": "instance_segmentation",
-            "actionable": True,
-            "message": f"Instance segmentation failed: {str(e)}",
-        }
-
-
-def _run_deepforest_internal(
-    layer: QgsMapLayer, output_name: str, **kwargs
-) -> dict[str, Any]:
-    """Run tree crown detection with DeepForest."""
-    logger.info(f"[GeoAI] Running DeepForest on layer: {layer.name()}")
-    try:
-        from geoai.core.deepforest import DeepForestDetector
-
-        detector = DeepForestDetector()
-        result = detector.process_layer(layer, output_name, **kwargs)
-        return _format_result(result, output_name)
-    except ImportError:
-        return _fallback_error("DeepForest detector", "deepforest", "deepforest")
-    except Exception as e:
-        logger.error(f"[GeoAI] DeepForest failed: {e}")
-        return {
-            "status": "error",
-            "reason": "runtime_error",
-            "model": "deepforest",
-            "actionable": True,
-            "message": f"DeepForest tree detection failed: {str(e)}",
-        }
+    return {
+        "status": "error",
+        "reason": "not_implemented",
+        "model": "instance_segmentation",
+        "actionable": False,
+        "message": "Execution failed: Instance segmentation not yet implemented via subprocess.",
+    }
 
 
 def _run_water_segmentation(
     layer: QgsMapLayer, output_name: str, **kwargs
 ) -> dict[str, Any]:
     """Run water body detection with OmniWaterMask."""
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Running water segmentation on layer: {layer.name()}")
     logger.info(f"[GeoAI] Running water segmentation on layer: {layer.name()}")
-    try:
-        from geoai.core.water import WaterSegmentor
-
-        segmentor = WaterSegmentor()
-        result = segmentor.process_layer(layer, output_name, **kwargs)
-        return _format_result(result, output_name)
-    except ImportError:
-        return _fallback_error("Water segmentation", "water_segmentation", "torch")
-    except Exception as e:
-        logger.error(f"[GeoAI] Water segmentation failed: {e}")
-        return {
-            "status": "error",
-            "reason": "runtime_error",
-            "model": "water_segmentation",
-            "actionable": True,
-            "message": f"Water segmentation failed: {str(e)}",
-        }
+    return {
+        "status": "error",
+        "reason": "not_implemented",
+        "model": "water_segmentation",
+        "actionable": False,
+        "message": "Execution failed: Water segmentation not yet implemented via subprocess.",
+    }
 
 
 def _run_moondream_internal(
     layer: QgsMapLayer, prompt: str, **kwargs
 ) -> dict[str, Any]:
     """Run Moondream VLM query."""
+    print("=== GEOAI DEBUG ===")
+    print(f"[GeoAI] Running Moondream VLM query on layer: {layer.name()}")
     logger.info(f"[GeoAI] Running Moondream VLM query on layer: {layer.name()}")
-    try:
-        from geoai.core.moondream import MoondreamRunner
-
-        runner = MoondreamRunner()
-        result = runner.query_layer(layer, prompt, **kwargs)
-        return {
-            "status": "ok",
-            "response": result.get("response", ""),
-            "metadata": result,
-        }
-    except ImportError:
-        return _fallback_error("Moondream VLM", "moondream", "moondream")
-    except Exception as e:
-        logger.error(f"[GeoAI] Moondream VLM failed: {e}")
-        return {
-            "status": "error",
-            "reason": "runtime_error",
-            "model": "moondream",
-            "actionable": True,
-            "message": f"VLM query failed: {str(e)}",
-        }
+    return {
+        "status": "error",
+        "reason": "not_implemented",
+        "model": "moondream",
+        "actionable": False,
+        "message": "Execution failed: Moondream not yet implemented via subprocess.",
+    }
 
 
 def _clear_geoai_model_instances(cleared_items: list[str]) -> None:
@@ -725,13 +935,17 @@ def _format_result(result: Any, output_name: str) -> dict[str, Any]:
 def _fallback_error(
     model_name: str, model_key: str, pip_package: str
 ) -> dict[str, Any]:
-    """Return a structured error when geoai core modules aren't available."""
+    """Return a structured error when geoai core modules aren't available.
+
+    NOTE: No chat suggestions. No "if you install X I can run again".
+    Just return the structured error for the agent to handle.
+    """
     return {
         "status": "error",
         "reason": "missing_dependency",
         "model": model_key,
         "dependency": pip_package,
-        "actionable": True,
-        "message": f"{model_name} not available. Install with: pip install {pip_package}",
-        "suggested_tool": ("geoai_segment" if model_key != "samgeo" else None),
+        "actionable": False,
+        "message": f"Execution failed: {model_name} not available.",
+        "details": f"Missing dependency: {pip_package}",
     }

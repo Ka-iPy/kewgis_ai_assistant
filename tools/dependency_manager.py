@@ -96,7 +96,7 @@ def run_with_retries(
     """
     result = None
 
-    for attempt in range(max_retries + 1):
+    for attempt in range(max_retries):
         if attempt > 0:
             logger.info(f"[GeoAI] Retry attempt {attempt}/{max_retries}")
 
@@ -121,30 +121,30 @@ def run_with_retries(
 
 
 def _install_dependency(name: str, dep: dict) -> dict[str, Any]:
-    """Install a dependency using GeoAI venv first, then system pip fallback."""
+    """Install a dependency using GeoAI venv_manager first (correct path for this setup)."""
     pip_name = dep["pip_name"]
     import_name = dep["import_name"]
 
-    # Option A: GeoAI venv (preferred)
+    # Option A: GeoAI venv_manager (PREFERRED - this is the correct path for the setup)
+    logger.info(f"[GeoAI] Attempting install via GeoAI venv_manager for {pip_name}")
+    result = _install_via_geoai_venv_manager(name, pip_name, import_name)
+    if result["status"] == "ok":
+        return result
+    logger.info(f"[GeoAI] GeoAI venv_manager failed: {result.get('message', '')}")
+
+    # Option B: GeoAI venv pip (fallback)
     if os.path.isfile(_VENV_PIP):
-        logger.info(
-            f"[GeoAI] Installing {pip_name} via GeoAI venv at {_GEOAI_VENV_PATH}"
-        )
+        logger.info(f"[GeoAI] Falling back to GeoAI venv pip at {_GEOAI_VENV_PATH}")
         result = _install_via_venv(pip_name, import_name)
         if result["status"] == "ok":
             return result
         logger.warning(
-            f"[GeoAI] GeoAI venv install failed: {result.get('message', '')}"
+            f"[GeoAI] GeoAI venv pip install failed: {result.get('message', '')}"
         )
 
-    # Option B: pip in current environment
+    # Option C: pip in current environment (last resort for Flatpak)
     logger.info(f"[GeoAI] Falling back to system pip for {pip_name}")
     result = _install_via_system_pip(pip_name, import_name)
-    if result["status"] == "ok":
-        return result
-
-    # Option C: Try GeoAI venv manager if available
-    result = _install_via_geoai_venv_manager(name, pip_name, import_name)
     if result["status"] == "ok":
         return result
 
@@ -153,13 +153,11 @@ def _install_dependency(name: str, dep: dict) -> dict[str, Any]:
         "reason": "environment_restricted",
         "dependency": name,
         "pip_package": pip_name,
-        "actionable": True,
+        "actionable": False,
         "message": (
             f"Cannot install '{pip_name}' in this QGIS environment. "
-            f"Options:\n"
-            f"  1. Use the GeoAI plugin's built-in dependency installer\n"
-            f"  2. Run: pip install {pip_name}\n"
-            f"  3. Set up ~/.qgis_geoai/ virtual environment"
+            f"The GeoAI venv at ~/.qgis_geoai/ should handle this. "
+            f"If issues persist, use the GeoAI plugin's dependency installer."
         ),
     }
 
@@ -295,13 +293,42 @@ def _install_via_system_pip(pip_name: str, import_name: str) -> dict[str, Any]:
 def _install_via_geoai_venv_manager(
     name: str, pip_name: str, import_name: str
 ) -> dict[str, Any]:
-    """Install via the GeoAI plugin's venv_manager module."""
+    """Install via the GeoAI plugin's venv_manager module.
+
+    If the venv doesn't exist yet, creates it and installs dependencies first.
+    """
     try:
         from ..geoai_panels import ensure_geoai_plugin_importable
 
         ensure_geoai_plugin_importable()
 
-        from geoai.core.venv_manager import ensure_venv_packages_available
+        from geoai.core.venv_manager import (
+            create_venv,
+            ensure_venv_packages_available,
+            install_dependencies,
+            venv_exists,
+        )
+
+        # Auto-create venv if it doesn't exist yet.
+        if not venv_exists():
+            logger.info("[GeoAI] Venv not found, auto-creating...")
+            success, msg = create_venv()
+            if not success:
+                logger.warning(f"[GeoAI] Venv creation failed: {msg}")
+                return {
+                    "status": "error",
+                    "reason": "venv_creation_failed",
+                    "dependency": pip_name,
+                    "actionable": True,
+                    "message": f"GeoAI venv creation failed: {msg}",
+                }
+            logger.info(f"[GeoAI] Venv created: {msg}")
+
+            # Install core packages into the new venv.
+            logger.info("[GeoAI] Installing dependencies into new venv...")
+            install_ok, install_msg = install_dependencies()
+            if not install_ok:
+                logger.warning(f"[GeoAI] Dependency install failed: {install_msg}")
 
         logger.info(f"[GeoAI] Using GeoAI venv_manager for {pip_name}")
         ensure_venv_packages_available()
