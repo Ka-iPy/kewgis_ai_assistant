@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -98,8 +99,13 @@ class SamGeoSubprocessClient:
             env = _get_clean_env_for_venv()
             popen_kwargs = dict(_get_subprocess_kwargs())
 
+            log_dir = os.path.expanduser("~/.qgis_geoai/logs")
+            os.makedirs(log_dir, exist_ok=True)
+            stderr_path = os.path.join(log_dir, "samgeo_stderr.log")
+
             try:
-                self._stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+                self._stderr_file = open(stderr_path, "w+", encoding="utf-8")
+                _log(f"SamGeo stderr logging to: {stderr_path}", Qgis.Info)
             except Exception:
                 self._stderr_file = None
 
@@ -111,7 +117,7 @@ class SamGeoSubprocessClient:
                 stderr=(
                     self._stderr_file
                     if self._stderr_file is not None
-                    else subprocess.DEVNULL
+                    else subprocess.PIPE
                 ),
                 text=True,
                 bufsize=1,
@@ -235,6 +241,8 @@ class SamGeoSubprocessClient:
         return result
 
     def close(self) -> None:
+        if not hasattr(self, "_lock") or self._lock is None:
+            return
         with self._lock:
             proc = self.process
             self.process = None
@@ -279,8 +287,21 @@ class SamGeoSubprocessClient:
     def _request(self, payload: Dict[str, Any], timeout: Optional[int] = None):
         with self._lock:
             if not self._is_running():
+                self._log_worker_exit()
                 self.initialize()
             return self._request_locked(payload, timeout=timeout)
+
+    def _log_worker_exit(self) -> None:
+        """Log stderr from a crashed worker for debugging."""
+        if self.process is not None and self.process.poll() is not None:
+            stderr_output = self._read_stderr()
+            if stderr_output:
+                _log(
+                    f"SamGeo worker exited with code {self.process.returncode}. "
+                    f"Last stderr:\n{stderr_output[-2000:]}",
+                    Qgis.Critical,
+                )
+            self._close_stderr_file()
 
     def _request_locked(self, payload: Dict[str, Any], timeout: Optional[int] = None):
         if not self._is_running():
@@ -387,6 +408,8 @@ class SamGeoSubprocessClient:
         return str(value)
 
     def __del__(self):
+        if sys.is_finalizing():
+            return
         try:
             self.close()
         except Exception:

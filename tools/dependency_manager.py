@@ -27,8 +27,49 @@ _GEOAI_DEPS = {
 }
 
 _GEOAI_VENV_PATH = os.path.expanduser("~/.qgis_geoai")
-_VENV_PYTHON = os.path.join(_GEOAI_VENV_PATH, "bin", "python")
-_VENV_PIP = os.path.join(_GEOAI_VENV_PATH, "bin", "pip")
+
+
+def _find_venv_dir() -> str:
+    """Find the versioned venv directory inside ~/.qgis_geoai/.
+
+    The venv_manager creates ``venv_pyX.Y/`` directories. Try the
+    canonical import first, then fall back to scanning on disk.
+    """
+    try:
+        from geoai.core.venv_manager import VENV_DIR
+
+        if os.path.isdir(VENV_DIR):
+            return VENV_DIR
+    except Exception:
+        pass
+
+    # Fallback: scan for venv_py* directories
+    if os.path.isdir(_GEOAI_VENV_PATH):
+        for entry in sorted(os.listdir(_GEOAI_VENV_PATH), reverse=True):
+            if entry.startswith("venv_py") and os.path.isdir(
+                os.path.join(_GEOAI_VENV_PATH, entry)
+            ):
+                return os.path.join(_GEOAI_VENV_PATH, entry)
+
+    # Last resort: use Python version from the current interpreter
+    py_ver = f"py{sys.version_info.major}.{sys.version_info.minor}"
+    return os.path.join(_GEOAI_VENV_PATH, f"venv_{py_ver}")
+
+
+def _get_venv_python() -> str:
+    """Get path to the venv Python executable."""
+    venv_dir = _find_venv_dir()
+    if sys.platform == "win32":
+        return os.path.join(venv_dir, "Scripts", "python.exe")
+    return os.path.join(venv_dir, "bin", "python3")
+
+
+def _get_venv_pip() -> str:
+    """Get path to the venv pip executable."""
+    venv_dir = _find_venv_dir()
+    if sys.platform == "win32":
+        return os.path.join(venv_dir, "Scripts", "pip.exe")
+    return os.path.join(venv_dir, "bin", "pip")
 
 
 def ensure_geoai_dependency(name: str, auto_install: bool = True) -> dict[str, Any]:
@@ -133,7 +174,7 @@ def _install_dependency(name: str, dep: dict) -> dict[str, Any]:
     logger.info(f"[GeoAI] GeoAI venv_manager failed: {result.get('message', '')}")
 
     # Option B: GeoAI venv pip (fallback)
-    if os.path.isfile(_VENV_PIP):
+    if os.path.isfile(_get_venv_pip()):
         logger.info(f"[GeoAI] Falling back to GeoAI venv pip at {_GEOAI_VENV_PATH}")
         result = _install_via_venv(pip_name, import_name)
         if result["status"] == "ok":
@@ -190,7 +231,7 @@ def _install_via_venv(pip_name: str, import_name: str) -> dict[str, Any]:
     """Install via the GeoAI virtual environment."""
     try:
         result = subprocess.run(
-            [_VENV_PIP, "install", "--quiet", pip_name],
+            [_get_venv_pip(), "install", "--quiet", pip_name],
             capture_output=True,
             text=True,
             timeout=300,

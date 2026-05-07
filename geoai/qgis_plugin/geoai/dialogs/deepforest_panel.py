@@ -1558,7 +1558,6 @@ class DeepForestDockWidget(QDockWidget):
             return
 
         try:
-            # Always auto-show as vector (GeoPackage) for best map display
             temp_file = tempfile.NamedTemporaryFile(
                 suffix=".gpkg", delete=False, prefix="deepforest_"
             )
@@ -1568,12 +1567,34 @@ class DeepForestDockWidget(QDockWidget):
 
             self._save_as_vector(temp_path, "GeoPackage")
 
+            if not os.path.exists(temp_path):
+                self.log_message(
+                    f"Auto-show failed: output file not created at {temp_path}",
+                    level=Qgis.Warning,
+                )
+                return
+
             layer = QgsVectorLayer(temp_path, "deepforest_detections", "ogr")
-            if layer.isValid():
-                self._apply_semi_transparent_style(layer)
-                QgsProject.instance().addMapLayer(layer)
-                self.results_text.append(f"\nAuto-saved to: {temp_path}")
-                self.log_message(f"Auto-saved detections to: {temp_path}")
+            if not layer.isValid():
+                self.log_message(
+                    f"Auto-show failed: layer validation failed for {temp_path}",
+                    level=Qgis.Warning,
+                )
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                return
+
+            if layer.featureCount() == 0:
+                self.log_message(
+                    "Auto-show skipped: layer contains no features",
+                    level=Qgis.Warning,
+                )
+                return
+
+            self._apply_semi_transparent_style(layer)
+            QgsProject.instance().addMapLayer(layer)
+            self.results_text.append(f"\nAuto-saved to: {temp_path}")
+            self.log_message(f"Auto-saved detections to: {temp_path}")
 
         except Exception as e:
             self.log_message(f"Auto-show failed: {str(e)}", level=Qgis.Warning)
@@ -1620,23 +1641,40 @@ class DeepForestDockWidget(QDockWidget):
                 self._save_as_vector(output_path, format_text)
 
             if self.add_to_map_check.isChecked():
-                layer_name = (
-                    "deepforest_detections"
-                    if use_temp_file
-                    else os.path.basename(output_path)
-                )
-
-                if "Raster" in format_text:
-                    layer = QgsRasterLayer(output_path, layer_name)
+                if not os.path.exists(output_path):
+                    self.log_message(
+                        f"Cannot add to map: output file not found at {output_path}",
+                        level=Qgis.Warning,
+                    )
                 else:
-                    layer = QgsVectorLayer(output_path, layer_name, "ogr")
+                    layer_name = (
+                        "deepforest_detections"
+                        if use_temp_file
+                        else os.path.basename(output_path)
+                    )
 
-                if layer.isValid():
-                    if isinstance(layer, QgsVectorLayer):
-                        self._apply_semi_transparent_style(layer)
-                    elif isinstance(layer, QgsRasterLayer):
-                        self._apply_raster_transparency(layer)
-                    QgsProject.instance().addMapLayer(layer)
+                    if "Raster" in format_text:
+                        layer = QgsRasterLayer(output_path, layer_name)
+                    else:
+                        layer = QgsVectorLayer(output_path, layer_name, "ogr")
+
+                    if layer.isValid() and layer.featureCount() > 0:
+                        try:
+                            if isinstance(layer, QgsVectorLayer):
+                                self._apply_semi_transparent_style(layer)
+                            elif isinstance(layer, QgsRasterLayer):
+                                self._apply_raster_transparency(layer)
+                            QgsProject.instance().addMapLayer(layer)
+                        except Exception as add_err:
+                            self.log_message(
+                                f"Failed to add layer to project: {add_err}",
+                                level=Qgis.Warning,
+                            )
+                    else:
+                        self.log_message(
+                            "Layer is invalid or empty, skipping add to map",
+                            level=Qgis.Warning,
+                        )
 
             self.results_text.append(f"\nSaved to: {output_path}")
             self.log_message(f"Results saved to: {output_path}")
@@ -2037,6 +2075,8 @@ class DeepForestDockWidget(QDockWidget):
     def _apply_raster_transparency(self, layer):
         """Make value 0 fully transparent and other values semi-transparent."""
         try:
+            if layer is None:
+                return
             from qgis.core import (
                 QgsRasterTransparency,
                 QgsRasterRenderer,
@@ -2066,17 +2106,24 @@ class DeepForestDockWidget(QDockWidget):
     def _apply_semi_transparent_style(self, layer):
         """Apply a semi-transparent fill style to a vector layer."""
         try:
+            if layer is None:
+                return
+            if not hasattr(layer, "renderer"):
+                return
+            renderer = layer.renderer()
+            if renderer is None:
+                return
             symbol = QgsFillSymbol.createSimple(
                 {
-                    "color": "0,255,0,50",  # green fill, 50% transparent
-                    "outline_color": "255,0,0,255",  # solid green outline
+                    "color": "0,255,0,50",
+                    "outline_color": "255,0,0,255",
                     "outline_width": "0.4",
                 }
             )
-            layer.renderer().setSymbol(symbol)
+            renderer.setSymbol(symbol)
             layer.triggerRepaint()
         except Exception:
-            pass  # Non-critical; default style is acceptable
+            pass
 
     def show_error(self, message):
         """Show an error message."""
@@ -2089,7 +2136,6 @@ class DeepForestDockWidget(QDockWidget):
 
     def cleanup(self):
         """Clean up resources when the dock is closed."""
-        # Stop workers if running
         if self.model_load_worker is not None and self.model_load_worker.isRunning():
             self.model_load_worker.terminate()
             self.model_load_worker.wait()
@@ -2098,7 +2144,6 @@ class DeepForestDockWidget(QDockWidget):
             self.predict_worker.terminate()
             self.predict_worker.wait()
 
-        # Clean up temporary files
         for temp_file in self._temp_files:
             try:
                 if os.path.exists(temp_file):
@@ -2109,6 +2154,9 @@ class DeepForestDockWidget(QDockWidget):
                     f"Failed to clean up temp file {temp_file}: {e}", level=Qgis.Warning
                 )
         self._temp_files.clear()
+
+        self.predictions = None
+        self.current_layer = None
 
         # Clean up model
         if self.deepforest is not None:

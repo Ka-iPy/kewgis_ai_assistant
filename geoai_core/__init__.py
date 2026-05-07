@@ -26,6 +26,7 @@ from qgis.core import (
 )
 from qgis.PyQt.QtCore import QRectF, QSize
 from qgis.PyQt.QtGui import QColor, QImage, QPainter
+from qgis.PyQt.QtWidgets import QApplication
 
 from ..ai_dock import AI_DOCK_INSTANCE
 
@@ -96,6 +97,7 @@ def _ensure_venv_available():
         # Check if key packages are installed.
         try:
             import torch  # noqa: F401
+
             print("[GeoAI DEBUG] torch importable — packages OK")
             logger.info("[GeoAI] Venv packages available (torch importable)")
             return True
@@ -104,10 +106,14 @@ def _ensure_venv_available():
 
         # Packages missing — install them.
         print("[GeoAI DEBUG] Starting install_dependencies()...")
-        logger.info("[GeoAI] Installing dependencies (this may take several minutes)...")
+        logger.info(
+            "[GeoAI] Installing dependencies (this may take several minutes)..."
+        )
         try:
             install_ok, install_msg = install_dependencies()
-            print(f"[GeoAI DEBUG] install_dependencies result: {install_ok}, {install_msg}")
+            print(
+                f"[GeoAI DEBUG] install_dependencies result: {install_ok}, {install_msg}"
+            )
             if not install_ok:
                 logger.warning(f"[GeoAI] Package install failed: {install_msg}")
             else:
@@ -120,6 +126,7 @@ def _ensure_venv_available():
         ensure_venv_packages_available()
         try:
             import importlib
+
             if "torch" in sys.modules:
                 importlib.reload(sys.modules["torch"])
             else:
@@ -136,7 +143,6 @@ def _ensure_venv_available():
         print(f"[GeoAI DEBUG] _ensure_venv_available exception: {e}")
         logger.warning(f"[GeoAI] _ensure_venv_available failed: {e}")
         return False
-
 
 
 def _resolve_layer(layer_name: str) -> QgsMapLayer:
@@ -243,7 +249,11 @@ def export_canvas_to_raster(
     height: Optional[int] = None,
     output_path: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Export the visible map canvas to a temporary raster file."""
+    """Export the visible map canvas to a temporary raster file.
+
+    Must be called from the main (GUI) thread. All Qt rendering APIs
+    used here are NOT thread-safe.
+    """
     import uuid
 
     if AI_DOCK_INSTANCE is None or AI_DOCK_INSTANCE.iface is None:
@@ -265,8 +275,59 @@ def export_canvas_to_raster(
             "message": "Cannot export canvas: map canvas not available.",
         }
 
+    try:
+        from qgis.PyQt.QtCore import QThread
+
+        if QThread.currentThread() != QApplication.instance().thread():
+            return {
+                "status": "error",
+                "reason": "wrong_thread",
+                "actionable": False,
+                "message": (
+                    "Canvas export must run on the main GUI thread. "
+                    "This is a bug — please report it."
+                ),
+            }
+    except Exception as e:
+        logger.warning(f"[GeoAI] Thread check skipped: {e}")
+
+    try:
+        map_settings = canvas.mapSettings()
+        if map_settings is None:
+            return {
+                "status": "error",
+                "reason": "map_settings_unavailable",
+                "actionable": False,
+                "message": "Cannot access canvas map settings.",
+            }
+        dest_crs = map_settings.destinationCrs()
+        canvas_layers = canvas.layers()
+    except Exception as e:
+        return {
+            "status": "error",
+            "reason": "canvas_state_error",
+            "actionable": False,
+            "message": f"Failed to read canvas state: {e}",
+        }
+
     if extent is None:
         extent = canvas.extent()
+
+    if (
+        extent is None
+        or extent.isEmpty()
+        or extent.width() <= 0
+        or extent.height() <= 0
+    ):
+        return {
+            "status": "error",
+            "reason": "invalid_extent",
+            "actionable": True,
+            "message": (
+                "Cannot export: canvas extent is empty or invalid. "
+                "Please zoom to a valid area first."
+            ),
+        }
 
     if height is None:
         height = (
@@ -275,12 +336,18 @@ def export_canvas_to_raster(
             else width
         )
 
+    height = max(1, min(height, 16384))
+    width = max(1, min(width, 16384))
+
     settings = QgsMapSettings()
     settings.setExtent(extent)
     settings.setOutputSize(QSize(width, height))
-    settings.setDestinationCrs(canvas.mapSettings().destinationCrs())
-    settings.setLayers(canvas.layers())
-    settings.setBackgroundColor(QColor(0, 0, 0, 0))
+    try:
+        settings.setDestinationCrs(dest_crs)
+    except Exception as e:
+        logger.warning(f"[GeoAI] Failed to set destination CRS: {e}")
+    settings.setLayers(canvas_layers)
+    settings.setBackgroundColor(QColor(255, 255, 255))
 
     if not settings.hasValidSettings():
         return {
@@ -290,18 +357,64 @@ def export_canvas_to_raster(
             "message": "Cannot create valid map settings for export.",
         }
 
-    image = QImage(settings.outputSize(), QImage.Format.Format_ARGB32)
-    image.fill(0)
+    try:
+        image = QImage(settings.outputSize(), QImage.Format.Format_ARGB32)
+        if image.isNull():
+            return {
+                "status": "error",
+                "reason": "image_creation_failed",
+                "actionable": True,
+                "message": f"Failed to create image buffer ({width}x{height}). Image may be too large.",
+            }
+        image.fill(0xFFFFFFFF)
+    except Exception as e:
+        return {
+            "status": "error",
+            "reason": "image_creation_failed",
+            "actionable": True,
+            "message": f"Failed to create image buffer: {e}",
+        }
 
-    renderer = QgsMapRendererCustomPainterJob(settings, QPainter(image))
-    renderer.renderSynchronously()
+    painter = None
+    renderer = None
+    try:
+        painter = QPainter(image)
+        if not painter.isActive():
+            return {
+                "status": "error",
+                "reason": "painter_init_failed",
+                "actionable": False,
+                "message": "Failed to initialize QPainter for canvas export.",
+            }
+
+        renderer = QgsMapRendererCustomPainterJob(settings, painter)
+        renderer.renderSynchronously()
+    except Exception as e:
+        return {
+            "status": "error",
+            "reason": "render_failed",
+            "actionable": False,
+            "message": f"Canvas rendering failed: {e}",
+        }
+    finally:
+        if painter is not None and painter.isActive():
+            painter.end()
 
     if output_path is None:
         output_path = os.path.join(
             tempfile.gettempdir(), f"gaia_canvas_{uuid.uuid4().hex[:8]}.tif"
         )
 
-    saved = image.save(output_path, "TIFF")
+    try:
+        saved = image.save(output_path, "TIFF")
+    except Exception as e:
+        return {
+            "status": "error",
+            "reason": "save_failed",
+            "actionable": True,
+            "message": f"Failed to save canvas raster: {e}",
+        }
+
     if not saved:
         return {
             "status": "error",
@@ -473,11 +586,14 @@ def detect_trees_pipeline(
     return {
         "status": "error",
         "reason": "all_methods_failed",
-        "actionable": False,
-        "message": "Execution failed",
+        "actionable": True,
+        "message": (
+            "Tree detection failed: GeoAI dependencies are not installed. "
+            "Please open the GeoAI plugin settings and run the dependency "
+            "installer to install DeepForest, SAM, and PyTorch."
+        ),
         "details": error_details,
     }
-
 
 
 def geoai_detect_water(
@@ -618,9 +734,10 @@ def _run_samgeo(layer: QgsMapLayer, output_name: str, **kwargs) -> dict[str, Any
     print(f"[GeoAI] Running SAM on layer: {layer.name()}")
     logger.info(f"[GeoAI] Running SAM on layer: {layer.name()}")
 
-    # STEP 35: FORCE SAM IMPORT
+    # Import SAM subprocess client
     try:
         from geoai.core.samgeo_subprocess import SamGeoSubprocessClient
+        from geoai.core.venv_manager import venv_exists
 
         print("[GeoAI DEBUG] SamGeoSubprocessClient imported successfully")
     except Exception as e:
@@ -629,9 +746,25 @@ def _run_samgeo(layer: QgsMapLayer, output_name: str, **kwargs) -> dict[str, Any
             "status": "error",
             "reason": "sam_runner_missing",
             "model": "samgeo",
-            "actionable": False,
-            "message": f"Execution failed: SAM runner not available.",
+            "actionable": True,
+            "message": (
+                "Execution failed: SAM runner not available. "
+                "Please open the GeoAI plugin settings and install dependencies."
+            ),
             "details": str(e),
+        }
+
+    # Check venv availability before launching subprocess
+    if not venv_exists():
+        return {
+            "status": "error",
+            "reason": "venv_not_found",
+            "model": "samgeo",
+            "actionable": True,
+            "message": (
+                "Execution failed: GeoAI virtual environment not found. "
+                "Please open the GeoAI plugin settings and install dependencies."
+            ),
         }
 
     try:
@@ -657,23 +790,23 @@ def _run_samgeo(layer: QgsMapLayer, output_name: str, **kwargs) -> dict[str, Any
                 "message": "Cannot find valid raster path for SAM processing",
             }
 
-        # Run SAM prediction
-        result = client.predict_subprocess(
-            image_path=layer_path,
-            mode=kwargs.get("mode", "everything"),
-            patch_size=kwargs.get("patch_size", 512),
-            patch_overlap=kwargs.get("patch_overlap", 0.1),
-            iou_threshold=kwargs.get("iou_threshold", 0.5),
-            dataloader_strategy=kwargs.get("dataloader_strategy", "auto"),
-            score_threshold=kwargs.get("score_threshold", 0.5),
-            batch_size=kwargs.get("batch_size", 4),
+        # Set the image, then generate masks using the correct SamGeo API
+        print(f"[GeoAI DEBUG] Setting SAM image: {layer_path}")
+        client.set_image(layer_path)
+
+        prompt = kwargs.get("prompt", "trees")
+        print(f"[GeoAI DEBUG] Generating SAM masks with prompt: {prompt}")
+        result = client.generate_masks(
+            prompt=prompt,
+            min_size=kwargs.get("min_size"),
+            max_size=kwargs.get("max_size"),
         )
         print(f"[GeoAI DEBUG] SAM completed: {result}")
         client.close()
 
         # Format result into a QGIS layer
         if result and isinstance(result, dict):
-            return _format_result(result, output_name)
+            return _format_result(result, output_name, source_layer=layer)
         return {
             "status": "ok",
             "message": "SAM segmentation completed",
@@ -775,7 +908,7 @@ def _run_deepforest_internal(
 
         # Format result
         if result and isinstance(result, dict):
-            return _format_result(result, output_name)
+            return _format_result(result, output_name, source_layer=layer)
         return {
             "status": "ok",
             "message": "DeepForest detection completed",
@@ -880,10 +1013,112 @@ def _clear_geoai_model_instances(cleared_items: list[str]) -> None:
         pass
 
 
-def _format_result(result: Any, output_name: str) -> dict[str, Any]:
+def _create_vector_layer_from_predictions(
+    pred_data: dict[str, Any],
+    output_name: str,
+    source_layer: Optional[QgsMapLayer] = None,
+) -> Optional[QgsVectorLayer]:
+    """Create a QgsVectorLayer from serialized prediction data.
+
+    Subprocess workers return predictions as:
+        {"pred_mode": "single"|"tile", "predictions": {"columns": [...], "records": [...]}}
+
+    This function converts those records into a proper vector layer with geometries.
+    """
+    try:
+        import tempfile
+        import uuid
+
+        predictions = pred_data.get("predictions")
+        if not predictions:
+            return None
+
+        records = predictions.get("records", [])
+        if not records:
+            return None
+
+        columns = predictions.get("columns", [])
+        has_bbox = all(c in columns for c in ("xmin", "ymin", "xmax", "ymax"))
+
+        if not has_bbox:
+            logger.warning("[GeoAI] Predictions missing bounding box columns")
+            return None
+
+        from shapely.geometry import box
+
+        gdf_rows = []
+        for rec in records:
+            try:
+                xmin = float(rec.get("xmin", 0))
+                ymin = float(rec.get("ymin", 0))
+                xmax = float(rec.get("xmax", 0))
+                ymax = float(rec.get("ymax", 0))
+                geom = box(
+                    min(xmin, xmax), min(ymin, ymax), max(xmin, xmax), max(ymin, ymax)
+                )
+                attrs = {
+                    k: v
+                    for k, v in rec.items()
+                    if k not in ("xmin", "ymin", "xmax", "ymax")
+                }
+                gdf_rows.append({"geometry": geom, **attrs})
+            except Exception as e:
+                logger.warning(f"[GeoAI] Skipping invalid prediction record: {e}")
+                continue
+
+        if not gdf_rows:
+            return None
+
+        import geopandas as gpd
+
+        gdf = gpd.GeoDataFrame(gdf_rows, geometry="geometry")
+
+        crs_wkt = None
+        if source_layer and source_layer.crs().isValid():
+            crs_wkt = source_layer.crs().toWkt()
+            try:
+                gdf.set_crs(crs_wkt, inplace=True, allow_override=True)
+            except Exception:
+                gdf.crs = crs_wkt
+
+        temp_dir = tempfile.gettempdir()
+        unique_id = uuid.uuid4().hex[:8]
+        output_path = os.path.join(temp_dir, f"geoai_{output_name}_{unique_id}.gpkg")
+
+        from geoai.core.proj_utils import safe_to_file
+
+        safe_to_file(gdf, output_path, driver="GPKG")
+
+        layer_name = f"{output_name}_detections"
+        vector_layer = QgsVectorLayer(output_path, layer_name, "ogr")
+
+        if vector_layer.isValid() and vector_layer.featureCount() > 0:
+            QgsProject.instance().addMapLayer(vector_layer)
+            logger.info(
+                f"[GeoAI] Created detection layer: {layer_name} "
+                f"({vector_layer.featureCount()} features)"
+            )
+            return vector_layer
+        else:
+            logger.warning("[GeoAI] Created vector layer is invalid or empty")
+            if os.path.exists(output_path):
+                os.remove(output_path)
+            return None
+
+    except Exception as e:
+        logger.error(f"[GeoAI] Failed to create vector layer from predictions: {e}")
+        return None
+
+
+def _format_result(
+    result: Any,
+    output_name: str,
+    source_layer: Optional[QgsMapLayer] = None,
+) -> dict[str, Any]:
     """Format a model result into a standard response dict.
 
     Ensures the result layer is added to the QGIS project.
+    Handles both QGIS layer objects and serialized subprocess prediction dicts.
     """
     if isinstance(result, QgsVectorLayer):
         QgsProject.instance().addMapLayer(result)
@@ -927,6 +1162,21 @@ def _format_result(result: Any, output_name: str) -> dict[str, Any]:
                 "crs": layer.crs().authid(),
                 **{k: v for k, v in result.items() if k != "layer"},
             }
+
+        if "predictions" in result and isinstance(result.get("predictions"), dict):
+            vector_layer = _create_vector_layer_from_predictions(
+                result, output_name, source_layer
+            )
+            if vector_layer is not None:
+                return {
+                    "status": "ok",
+                    "layer": vector_layer.name(),
+                    "type": "vector",
+                    "features": vector_layer.featureCount(),
+                    "crs": vector_layer.crs().authid(),
+                    **{k: v for k, v in result.items() if k != "predictions"},
+                }
+
         return {"status": "ok", **result}
     else:
         return {"status": "ok", "message": str(result)}

@@ -614,6 +614,30 @@ def _get_clean_env_for_venv() -> dict:
     if proxy_url:
         env.setdefault("HTTP_PROXY", proxy_url)
         env.setdefault("HTTPS_PROXY", proxy_url)
+
+    # Prevent native crashes from Torch + QGIS + OpenMP conflicts.
+    # These are the #1 cause of silent QGIS hard crashes during GeoAI inference.
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("MKL_NUM_THREADS", "1")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    env.setdefault("NUMEXPR_NUM_THREADS", "1")
+
+    # Isolate CUDA visibility to prevent GPU driver crashes.
+    # Override only if not already set by user — allows manual GPU selection.
+    if "CUDA_VISIBLE_DEVICES" not in env:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+
+    # Prevent Torch from spawning extra processes that can deadlock.
+    env.setdefault("TORCH_NUM_THREADS", "1")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+
+    # Disable Torch distributed/parallel features that cause crashes.
+    env.setdefault("WORLD_SIZE", "1")
+    env.setdefault("RANK", "0")
+    env.setdefault("MASTER_ADDR", "127.0.0.1")
+    env.setdefault("MASTER_PORT", "12356")
+
     return env
 
 
@@ -1136,8 +1160,9 @@ def _wrap_bare_imports(filepath: str) -> bool:
         compile(new_content, filepath, "exec")
     except SyntaxError as exc:
         _log(
-            "Patched {} would have syntax error at line {}, "
-            "skipping write".format(filepath, exc.lineno),
+            "Patched {} would have syntax error at line {}, skipping write".format(
+                filepath, exc.lineno
+            ),
             Qgis.Warning,
         )
         return False
@@ -1193,7 +1218,7 @@ def _fix_proj_data(site_packages: str) -> None:
             os.environ["PROJ_DATA"] = proj_data_dir
             os.environ["PROJ_LIB"] = proj_data_dir
             _log(
-                f"Set PROJ_DATA={proj_data_dir} " f"(pyproj API unavailable: {exc})",
+                f"Set PROJ_DATA={proj_data_dir} (pyproj API unavailable: {exc})",
                 Qgis.Info,
             )
     else:
@@ -2109,8 +2134,7 @@ def install_dependencies(
         if _is_cpu_torch_installed(python_path, _precheck_env, _precheck_kwargs):
             _force_cuda_reinstall = True
             _log(
-                "CPU torch detected in venv, CUDA packages will use "
-                "--force-reinstall",
+                "CPU torch detected in venv, CUDA packages will use --force-reinstall",
                 Qgis.Info,
             )
 
@@ -2444,8 +2468,9 @@ def install_dependencies(
                 if _is_proxy_auth_error(install_error_msg):
                     return (
                         False,
-                        "Failed to install {}: proxy authentication "
-                        "required".format(package_name),
+                        "Failed to install {}: proxy authentication required".format(
+                            package_name
+                        ),
                     )
                 if _is_network_error(install_error_msg):
                     return (
@@ -2463,8 +2488,9 @@ def install_dependencies(
                 ):
                     return (
                         False,
-                        "Failed to install {}: process crashed "
-                        "(code {})".format(package_name, last_returncode),
+                        "Failed to install {}: process crashed (code {})".format(
+                            package_name, last_returncode
+                        ),
                     )
                 return (
                     False,
@@ -2639,8 +2665,9 @@ def install_dependencies(
                         )
                         if result.returncode == 0:
                             _log(
-                                "Batch succeeded without optional "
-                                "package {}".format(failed_pkg),
+                                "Batch succeeded without optional package {}".format(
+                                    failed_pkg
+                                ),
                                 Qgis.Warning,
                             )
 
@@ -2660,14 +2687,16 @@ def install_dependencies(
                 if _is_ssl_error(error_output):
                     return (
                         False,
-                        "Failed to install {}: SSL certificate "
-                        "error".format(failed_pkg),
+                        "Failed to install {}: SSL certificate error".format(
+                            failed_pkg
+                        ),
                     )
                 if _is_proxy_auth_error(error_output):
                     return (
                         False,
-                        "Failed to install {}: proxy authentication "
-                        "required".format(failed_pkg),
+                        "Failed to install {}: proxy authentication required".format(
+                            failed_pkg
+                        ),
                     )
                 if _is_network_error(error_output):
                     return (
@@ -2685,8 +2714,9 @@ def install_dependencies(
                 ):
                     return (
                         False,
-                        "Failed to install {}: process crashed "
-                        "(code {})".format(failed_pkg, result.returncode),
+                        "Failed to install {}: process crashed (code {})".format(
+                            failed_pkg, result.returncode
+                        ),
                     )
                 return (
                     False,
@@ -3061,8 +3091,9 @@ def get_venv_status() -> Tuple[bool, str]:
         current_hash = _compute_deps_hash()
         if stored_hash is not None and stored_hash != current_hash:
             _log(
-                "get_venv_status: deps hash mismatch "
-                "(stored={}, current={})".format(stored_hash, current_hash),
+                "get_venv_status: deps hash mismatch (stored={}, current={})".format(
+                    stored_hash, current_hash
+                ),
                 Qgis.Warning,
             )
             return False, "Dependencies need updating"
@@ -3303,8 +3334,9 @@ def create_venv_and_install(
     if not is_valid and cuda_enabled:
         if _is_torch_related_verify_failure(verify_msg):
             _log(
-                "Verification failed with CUDA torch, "
-                "falling back to CPU: {}".format(verify_msg),
+                "Verification failed with CUDA torch, falling back to CPU: {}".format(
+                    verify_msg
+                ),
                 Qgis.Warning,
             )
             _reinstall_cpu_torch(VENV_DIR, progress_callback=progress_callback)
