@@ -75,7 +75,7 @@ def _http_post(url: str, headers: dict[str, str], data: bytes, timeout: int) -> 
 # ---------------------------------------------------------------------------
 
 _ANTHROPIC_API_VERSION = "2023-06-01"
-_ANTHROPIC_MAX_TOKENS = 4096
+_ANTHROPIC_MAX_TOKENS = 8192
 
 
 def _openai_tools_to_anthropic(
