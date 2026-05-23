@@ -28,9 +28,10 @@ def _algorithm_descriptions() -> str:
 @registry.register(
     name="qgis_run_arcgeek_tool",
     description=(
-        "Run an ArcGeek Calculator processing algorithm by key name. "
-        "This opens the QGIS Processing dialog for the chosen algorithm, "
-        "or runs it headlessly if parameters are fully specified.\n\n"
+        "Run an ArcGeek Calculator processing algorithm by key name headlessly. "
+        "You MUST provide all required parameters in the 'parameters' dict. "
+        "If you don't know the parameters, call this tool with ONLY the algorithm "
+        "key to receive a detailed list of required and optional parameters.\n\n"
         "Available algorithms:\n"
         "  • coordinate: Calculate Point Coordinates\n"
         "  • line: Calculate Line Geometry\n"
@@ -67,8 +68,8 @@ def _algorithm_descriptions() -> str:
             "parameters": {
                 "type": "object",
                 "description": (
-                    "Optional dict of processing parameters. If omitted, "
-                    "the QGIS Processing dialog will open interactively."
+                    "Dict of processing parameters. If omitted, the tool returns "
+                    "parameter definitions for the algorithm."
                 ),
             },
         },
@@ -105,15 +106,24 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:
             return {"ok": False, "algorithm": alg_key, "error": str(e)}
     else:
-        # Open the interactive processing dialog
-        from qgis import processing
-
+        # Return parameter definitions instead of opening a dialog
+        param_info = []
         try:
-            processing.execAlgorithmDialog(alg_instance)
+            for param in alg_instance.parameterDefinitions():
+                param_info.append(
+                    {
+                        "name": param.name(),
+                        "type": param.type(),
+                        "description": param.description() or "",
+                        "default": str(param.defaultValue()) if param.defaultValue() is not None else None,
+                        "optional": param.flags() & 2,  # QgsProcessingParameterDefinition.FlagOptional
+                    }
+                )
             return {
                 "ok": True,
                 "algorithm": alg_key,
-                "message": f"Opened {alg_info['label']} dialog.",
+                "help": f"Parameters for {alg_info['label']}",
+                "parameters": param_info,
             }
         except Exception as e:
-            return {"ok": False, "algorithm": alg_key, "error": str(e)}
+            return {"ok": False, "algorithm": alg_key, "error": f"Could not fetch parameters: {str(e)}"}

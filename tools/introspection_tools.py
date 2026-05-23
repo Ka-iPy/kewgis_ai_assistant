@@ -223,3 +223,60 @@ def _tool_search_algorithms(iface, args: dict[str, Any]) -> dict[str, Any]:
         "matches_found": len(matches),
         "algorithms": matches,
     }
+
+
+# ── qgis_get_log_messages ───────────────────────────────────────────
+
+
+@registry.register(
+    name="qgis_get_log_messages",
+    description=(
+        "Retrieve recent QGIS log messages across all categories (General, "
+        "Processing, Plugins, etc.). Use this to debug errors, check "
+        "processing outputs, or see system warnings."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "max_messages": {
+                "type": "integer",
+                "description": "Maximum number of recent messages to return (default 50).",
+                "default": 50,
+            },
+            "tag": {
+                "type": "string",
+                "description": "Optional: filter messages by tag (e.g., 'Processing', 'GAIA').",
+            },
+        },
+    },
+)
+def _tool_get_log_messages(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.utils import plugins
+    
+    # Try to find the GaiaAlphaPlugin instance
+    plugin_instance = None
+    for p in plugins.values():
+        if p.__class__.__name__ == "GaiaAlphaPlugin":
+            plugin_instance = p
+            break
+            
+    if not plugin_instance:
+        return {"ok": False, "error": "GaiaAlphaPlugin instance not found."}
+        
+    history = plugin_instance.get_log_history()
+    
+    max_messages = int(args.get("max_messages", 50))
+    tag_filter = args.get("tag")
+    
+    filtered = history
+    if tag_filter:
+        filtered = [m for m in filtered if m["tag"] == tag_filter]
+        
+    # Get the latest messages
+    result_messages = filtered[-max_messages:]
+    
+    return {
+        "ok": True,
+        "count": len(result_messages),
+        "messages": result_messages
+    }

@@ -4,7 +4,7 @@ import json
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtCore import QEvent, Qt, QTimer
+from qgis.PyQt.QtCore import QEvent, Qt, QTimer, pyqtSlot
 from qgis.PyQt.QtGui import QFont
 from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
@@ -18,9 +18,12 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from .ai_client import AiClientError, chat_completion
+from .ai_worker import AiWorker
 from .context_builder import build_project_context
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
+from .scripts_dialog import UsedScriptsDialog
 from .tools import SIMPLE_MODE_TOOLS, TOOLS, execute_tool
+from .tools.state import script_tracker
 
 _MAX_TOOL_ROUNDS = 1000
 _MAX_CONTEXT_MESSAGES = 20
@@ -348,6 +351,8 @@ class AiAssistantDock(QgsDockWidget):
 
         self.iface = iface
         self._messages: list[dict] = []
+        self._worker: AiWorker | None = None
+        self._undo_idx: int = 0
         global AI_DOCK_INSTANCE
         AI_DOCK_INSTANCE = self
 
@@ -368,33 +373,63 @@ class AiAssistantDock(QgsDockWidget):
         self.input.setFixedHeight(72)
         self.input.installEventFilter(self)
 
+        # --- Button row ---------------------------------------------------
         row = QHBoxLayout()
         self.send_btn = QPushButton(self.tr("Send"))
         self.send_btn.setDefault(True)
         self.send_btn.clicked.connect(self._on_send)
         self.clear_btn = QPushButton(self.tr("Clear chat"))
         self.clear_btn.clicked.connect(self._clear_chat)
+        self.scripts_btn = QPushButton(self.tr("View Used Scripts"))
+        self.scripts_btn.clicked.connect(self._view_used_scripts)
         self.settings_btn = QPushButton(self.tr("Settings…"))
         self.settings_btn.clicked.connect(self._open_settings)
         row.addWidget(self.send_btn)
         row.addWidget(self.clear_btn)
+        row.addWidget(self.scripts_btn)
         row.addStretch()
         row.addWidget(self.settings_btn)
 
+        # --- Status bar (hidden by default) --------------------------------
+        self._status_bar = QWidget()
+        status_layout = QHBoxLayout(self._status_bar)
+        status_layout.setContentsMargins(4, 2, 4, 2)
+
+        self._status_icon = QLabel("🤖")
+        self._status_label = QLabel("")
+        self._status_label.setStyleSheet(
+            "color: #1565c0; font-weight: bold; font-size: 12px;"
+        )
+        self._cancel_btn = QPushButton(self.tr("Cancel"))
+        self._cancel_btn.setFixedWidth(70)
+        self._cancel_btn.setStyleSheet(
+            "background-color: #c62828; color: white; border-radius: 3px; padding: 2px 8px;"
+        )
+        self._cancel_btn.clicked.connect(self._on_cancel)
+
+        status_layout.addWidget(self._status_icon)
+        status_layout.addWidget(self._status_label, stretch=1)
+        status_layout.addWidget(self._cancel_btn)
+
+        self._status_bar.setStyleSheet(
+            "background-color: #e3f2fd; border: 1px solid #90caf9; border-radius: 4px;"
+        )
+        self._status_bar.hide()
+
+        # --- Assemble layout -----------------------------------------------
         layout.addWidget(QLabel(self.tr("Conversation")))
         layout.addWidget(self.log, stretch=1)
+        layout.addWidget(self._status_bar)
         layout.addWidget(self.input)
         layout.addLayout(row)
 
         self.setWidget(body)
 
-        # --- Typing indicator ------------------------------------------
+        # --- Typing animation timer (kept for backwards compat) -----------
         self._typing_timer = QTimer(self)
         self._typing_timer.setInterval(400)
-        self._typing_timer.timeout.connect(self._animate_typing)
-        self._typing_phase = 0
-        _TYPING_ANCHOR = "_gaia_typing_indicator"
-        self._typing_anchor = _TYPING_ANCHOR
+        self._typing_timer.timeout.connect(self._animate_status)
+        self._status_phase = 0
 
     def eventFilter(self, obj, event):
         event_types = (
@@ -465,72 +500,80 @@ class AiAssistantDock(QgsDockWidget):
             safe = html.escape(text)
             self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
 
-    # --- Typing indicator helpers ------------------------------------
+    # --- Status bar helpers -----------------------------------------------
 
-    _TYPING_FRAMES = ["●○○", "●●○", "●●●", "○●●", "○○●", "○○○"]
+    _STATUS_FRAMES = ["●○○", "●●○", "●●●", "○●●", "○○●", "○○○"]
 
-    def _show_typing(self):
-        """Insert an animated 'Thinking' indicator at the end of the log."""
-        self._typing_phase = 0
-        dots = self._TYPING_FRAMES[0]
-        self.log.append(
-            f'<p id="{self._typing_anchor}">'
-            f'<b style="color:#757575">Assistant</b>  '
-            f'<span style="color:#9e9e9e; letter-spacing:2px">{dots}</span></p>'
-        )
+    def _show_status(self, text: str):
+        """Show the status bar with the given activity text."""
+        self._status_label.setText(text)
+        self._status_phase = 0
+        self._status_bar.show()
         self._typing_timer.start()
 
-    def _animate_typing(self):
-        """Cycle the dot animation in the typing indicator."""
-        self._typing_phase = (self._typing_phase + 1) % len(self._TYPING_FRAMES)
-        dots = self._TYPING_FRAMES[self._typing_phase]
-        # Find and replace the indicator line in the HTML
-        doc_html = self.log.toHtml()
-        import re
+    def _update_status_text(self, text: str):
+        """Update just the status text (called from worker signal)."""
+        self._status_label.setText(text)
 
-        pattern = rf'(<p[^>]*id="{re.escape(self._typing_anchor)}"[^>]*>)(.*?)(</p>)'
-        replacement = (
-            rf'\1<b style="color:#757575">Assistant</b>  '
-            rf'<span style="color:#9e9e9e; letter-spacing:2px">{dots}</span>\3'
-        )
-        new_html, count = re.subn(
-            pattern, replacement, doc_html, count=1, flags=re.DOTALL
-        )
-        if count:
-            self.log.setHtml(new_html)
-            # Scroll to bottom
-            sb = self.log.verticalScrollBar()
-            sb.setValue(sb.maximum())
+    def _animate_status(self):
+        """Cycle the animation in the status icon."""
+        self._status_phase = (self._status_phase + 1) % len(self._STATUS_FRAMES)
+        dots = self._STATUS_FRAMES[self._status_phase]
+        self._status_icon.setText(f"🤖 {dots}")
 
-    def _hide_typing(self):
-        """Remove the typing indicator from the log."""
+    def _hide_status(self):
+        """Hide the status bar."""
         self._typing_timer.stop()
-        doc_html = self.log.toHtml()
-        import re
-
-        pattern = rf'<p[^>]*id="{re.escape(self._typing_anchor)}"[^>]*>.*?</p>'
-        new_html = re.sub(pattern, "", doc_html, count=1, flags=re.DOTALL)
-        if new_html != doc_html:
-            self.log.setHtml(new_html)
-            sb = self.log.verticalScrollBar()
-            sb.setValue(sb.maximum())
+        self._status_bar.hide()
+        self._status_icon.setText("🤖")
 
     def _clear_chat(self):
         self._typing_timer.stop()
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
         self._messages.clear()
         self.log.clear()
+        self._hide_status()
 
     def _open_settings(self):
         dlg = SettingsDialog(self)
         dlg.exec()
 
+    def _view_used_scripts(self):
+        scripts = script_tracker.get_scripts()
+        if not scripts:
+            QMessageBox.information(
+                self,
+                self.tr("View Used Scripts"),
+                self.tr("No scripts have been executed in this session yet."),
+            )
+            return
+            
+        dlg = UsedScriptsDialog(scripts, self)
+        dlg.exec()
+
     # ------------------------------------------------------------------
-    # Main send handler
+    # Cancel handler
+    # ------------------------------------------------------------------
+
+    def _on_cancel(self):
+        """Cancel the running worker."""
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._update_status_text("Cancelling…")
+
+    # ------------------------------------------------------------------
+    # Main send handler (async — non-blocking)
     # ------------------------------------------------------------------
 
     def _on_send(self):
         text = self.input.toPlainText().strip()
         if not text:
+            return
+
+        # Don't allow sending while worker is running
+        if self._worker and self._worker.isRunning():
             return
 
         url, api_key, model, provider, include_ctx, simple_mode, include_samples = (
@@ -547,7 +590,7 @@ class AiAssistantDock(QgsDockWidget):
         self.input.clear()
         self._append_log("You", text)
 
-        undo_idx = len(self._messages)
+        self._undo_idx = len(self._messages)
         self._messages.append({"role": "user", "content": text})
 
         system_prompt = _build_system_prompt(
@@ -556,93 +599,85 @@ class AiAssistantDock(QgsDockWidget):
             include_samples=include_samples,
         )
 
-        messages: list[dict] = [{"role": "system", "content": system_prompt}]
-        messages.extend(_sanitize_history(self._messages[-_MAX_CONTEXT_MESSAGES:]))
+        api_messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        api_messages.extend(_sanitize_history(self._messages[-_MAX_CONTEXT_MESSAGES:]))
 
         # Choose tool set based on mode
         active_tools = SIMPLE_MODE_TOOLS if simple_mode else TOOLS
 
+        # Disable input
         self.send_btn.setEnabled(False)
-        self._show_typing()
+        self.input.setEnabled(False)
+        self._show_status("Thinking…")
+
+        # Create and start worker
+        self._worker = AiWorker(
+            url=url,
+            api_key=api_key,
+            model=model,
+            provider=provider,
+            messages=api_messages,
+            active_tools=active_tools,
+            internal_messages=list(self._messages),  # copy for the worker
+            max_rounds=_MAX_TOOL_ROUNDS,
+            max_tool_payload=_MAX_TOOL_PAYLOAD,
+            parent=None,  # prevent parent-thread affinity issues
+        )
+
+        # Connect signals
+        self._worker.status_update.connect(self._on_worker_status)
+        self._worker.append_log.connect(self._on_worker_log)
+        self._worker.request_tool.connect(self._on_worker_tool_request)
+        self._worker.finished_ok.connect(self._on_worker_finished)
+        self._worker.finished_error.connect(self._on_worker_error)
+        self._worker.finished.connect(self._on_worker_thread_done)
+
+        self._worker.start()
+
+    # ------------------------------------------------------------------
+    # Worker signal slots (main thread)
+    # ------------------------------------------------------------------
+
+    @pyqtSlot(str)
+    def _on_worker_status(self, text: str):
+        """Update the status bar text."""
+        self._update_status_text(text)
+
+    @pyqtSlot(str, str)
+    def _on_worker_log(self, who: str, text: str):
+        """Append a log entry from the worker."""
+        self._append_log(who, text)
+
+    @pyqtSlot(str, str, str)
+    def _on_worker_tool_request(self, call_id: str, tool_name: str, args_json: str):
+        """Execute a tool on the main thread (QGIS API safe), then return result."""
         try:
-            for _round in range(_MAX_TOOL_ROUNDS):
-                from qgis.PyQt.QtWidgets import QApplication
+            args = json.loads(args_json) if args_json else {}
+            if not isinstance(args, dict):
+                args = {}
+        except json.JSONDecodeError:
+            args = {}
 
-                QApplication.processEvents()
-                result = chat_completion(
-                    url, api_key, model, messages, tools=active_tools, provider=provider
-                )
-                self._hide_typing()
+        result = execute_tool(tool_name, args, self.iface)
 
-                messages.append(result.assistant_message)
-                self._messages.append(copy.deepcopy(result.assistant_message))
+        # Send result back to worker
+        if self._worker:
+            self._worker.deliver_tool_result(result)
 
-                assistant_preview = result.assistant_message.get("content")
-                if isinstance(assistant_preview, str) and assistant_preview.strip():
-                    self._append_log("Assistant", assistant_preview.strip())
+    @pyqtSlot(list)
+    def _on_worker_finished(self, final_messages: list):
+        """Worker completed successfully — update the internal messages."""
+        self._messages = final_messages
 
-                if not result.tool_calls:
-                    if not (
-                        isinstance(assistant_preview, str) and assistant_preview.strip()
-                    ):
-                        c = result.assistant_message.get("content")
-                        tail = c.strip() if isinstance(c, str) else ""
-                        self._append_log("Assistant", tail or self.tr("(no text)"))
-                    break
+    @pyqtSlot(str)
+    def _on_worker_error(self, error_msg: str):
+        """Worker failed — rollback messages and show error."""
+        self._messages = self._messages[: self._undo_idx]
+        self._append_log("Error", error_msg)
 
-                if (
-                    not isinstance(assistant_preview, str)
-                    or not assistant_preview.strip()
-                ):
-                    self._append_log("Assistant", self.tr("(calling tools…)"))
-
-                for tc in result.tool_calls:
-                    if not tc.name:
-                        body = json.dumps({"ok": False, "error": "missing tool name"})
-                    else:
-                        try:
-                            args = (
-                                json.loads(tc.arguments_json)
-                                if tc.arguments_json
-                                else {}
-                            )
-                            if not isinstance(args, dict):
-                                args = {}
-                        except json.JSONDecodeError:
-                            body = json.dumps(
-                                {"ok": False, "error": "invalid JSON in tool arguments"}
-                            )
-                        else:
-                            body = execute_tool(tc.name, args, self.iface)
-
-                    preview = body if len(body) <= 1200 else body[:1200] + "…"
-                    self._append_log("Tool", f"{tc.name}\n{preview}")
-
-                    safe_body = (
-                        body
-                        if len(body) <= _MAX_TOOL_PAYLOAD
-                        else body[:_MAX_TOOL_PAYLOAD] + "..."
-                    )
-                    tool_msg = {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": safe_body,
-                    }
-                    messages.append(tool_msg)
-                    self._messages.append(copy.deepcopy(tool_msg))
-
-                # Show typing again while waiting for the next tool round
-                self._show_typing()
-            else:
-                raise AiClientError(
-                    self.tr("Stopped: too many tool rounds ({0}).").format(
-                        _MAX_TOOL_ROUNDS
-                    )
-                )
-
-        except AiClientError as e:
-            self._messages = self._messages[:undo_idx]
-            self._append_log("Error", str(e))
-        finally:
-            self._hide_typing()
-            self.send_btn.setEnabled(True)
+    def _on_worker_thread_done(self):
+        """Called when the QThread actually finishes (success or error)."""
+        self._hide_status()
+        self.send_btn.setEnabled(True)
+        self.input.setEnabled(True)
+        self._worker = None

@@ -1,6 +1,6 @@
 import os
 
-from typing import Optional
+from typing import Any, Optional
 
 from qgis.core import (
     Qgis,
@@ -8,6 +8,7 @@ from qgis.core import (
     QgsLayerTreeNode,
     QgsMapLayer,
     QgsWkbTypes,
+    QgsMessageLog,
 )
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
@@ -37,6 +38,10 @@ class GaiaAlphaPlugin:
         self.arcgeek_actions: list[QAction] = []
         self.context_menu_actions: list[QAction] = []
         self.go_to_xy_dialog: Optional[GoToXYDialog] = None
+
+        # Log collection
+        self.log_history: list[dict[str, Any]] = []
+        QgsApplication.messageLog().messageReceived.connect(self._on_message_received)
 
     # ------------------------------------------------------------------
     # Icon helper
@@ -478,6 +483,27 @@ class GaiaAlphaPlugin:
         from qgis.PyQt.QtCore import QCoreApplication
 
         return QCoreApplication.translate("GaiaAlphaPlugin", msg)
+
+    # ------------------------------------------------------------------
+    # Log listener
+    # ------------------------------------------------------------------
+
+    def _on_message_received(self, message, tag, level):
+        from datetime import datetime
+        
+        # Keep only the last 500 messages to avoid memory issues
+        if len(self.log_history) > 500:
+            self.log_history.pop(0)
+            
+        self.log_history.append({
+            "timestamp": datetime.now().isoformat(),
+            "message": message,
+            "tag": tag,
+            "level": level
+        })
+
+    def get_log_history(self) -> list[dict[str, Any]]:
+        return self.log_history
 
     # ------------------------------------------------------------------
     # Unload

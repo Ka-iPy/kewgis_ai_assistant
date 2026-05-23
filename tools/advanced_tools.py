@@ -12,7 +12,7 @@ from typing import Any
 
 from .helpers import refresh_canvas
 from .registry import registry
-from .state import WorkflowAgent
+from .state import WorkflowAgent, script_tracker
 
 
 # ── qgis_plan_and_execute ────────────────────────────────────────────
@@ -181,6 +181,9 @@ def _tool_execute_python_code(iface, args: dict[str, Any]) -> dict[str, Any]:
     if violations:
         violation_msgs = [f"Line {v.line}: {v.message}" for v in violations]
         raise ValueError("Security violation detected:\n" + "\n".join(violation_msgs))
+
+    # Record the code for user review
+    script_tracker.add_script(code, "Execute Python Code")
 
     # -- Safe __import__ wrapper: only allow whitelisted modules ----------
     _ALLOWED_MODULES = frozenset({

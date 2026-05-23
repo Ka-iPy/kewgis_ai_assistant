@@ -39,6 +39,38 @@ class ActionTracker:
 
 tracker = ActionTracker()
 
+
+# =====================================================================
+# Script Tracker (record executed code)
+# =====================================================================
+
+
+class ScriptTracker:
+    """Helper to store executed Python scripts for user review."""
+
+    def __init__(self):
+        self.scripts: list[dict[str, str]] = []
+
+    def add_script(self, code: str, description: str = ""):
+        from datetime import datetime
+
+        self.scripts.append(
+            {
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "code": code,
+                "description": description,
+            }
+        )
+
+    def clear(self):
+        self.scripts.clear()
+
+    def get_scripts(self) -> list[dict[str, str]]:
+        return self.scripts
+
+
+script_tracker = ScriptTracker()
+
 MAX_STEPS = 8
 MAX_RETRIES = 2
 

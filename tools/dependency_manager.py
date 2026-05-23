@@ -24,6 +24,8 @@ _GEOAI_DEPS = {
         "pip_name": "segment-anything",
     },
     "rasterio": {"import_name": "rasterio", "pip_name": "rasterio"},
+    "pystac_client": {"import_name": "pystac_client", "pip_name": "pystac-client"},
+    "planetary_computer": {"import_name": "planetary_computer", "pip_name": "planetary-computer"},
 }
 
 _GEOAI_VENV_PATH = os.path.expanduser("~/.qgis_geoai")
@@ -274,6 +276,8 @@ def _install_via_venv(pip_name: str, import_name: str) -> dict[str, Any]:
 def _install_via_system_pip(pip_name: str, import_name: str) -> dict[str, Any]:
     """Install via system pip in current QGIS Python environment."""
     try:
+        # 1. Try standard install first
+        logger.info(f"[GeoAI] Attempting standard pip install for {pip_name}")
         result = subprocess.run(
             [sys.executable, "-m", "pip", "install", "--quiet", pip_name],
             capture_output=True,
@@ -281,28 +285,44 @@ def _install_via_system_pip(pip_name: str, import_name: str) -> dict[str, Any]:
             timeout=300,
         )
 
-        if result.returncode != 0:
-            return {
-                "status": "error",
-                "reason": "pip_install_failed",
-                "dependency": pip_name,
-                "actionable": True,
-                "message": f"pip install failed: {result.stderr[:300]}",
-            }
-
-        if _try_import(import_name):
+        if result.returncode == 0 and _try_import(import_name):
             return {
                 "status": "ok",
                 "dependency": pip_name,
                 "message": f"Installed {pip_name} via system pip.",
             }
 
+        # 2. Try --user install as a fallback for restricted environments (Flatpak)
+        logger.info(f"[GeoAI] Attempting --user install for {pip_name}")
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--user", "--quiet", pip_name],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+
+        if result.returncode == 0:
+            if _try_import(import_name):
+                return {
+                    "status": "ok",
+                    "dependency": pip_name,
+                    "message": f"Installed {pip_name} via system pip (--user).",
+                }
+            else:
+                return {
+                    "status": "error",
+                    "reason": "pip_import_failed",
+                    "dependency": pip_name,
+                    "actionable": True,
+                    "message": f"pip install succeeded but import of {import_name} failed. You may need to restart QGIS.",
+                }
+
         return {
             "status": "error",
-            "reason": "pip_import_failed",
+            "reason": "pip_install_failed",
             "dependency": pip_name,
             "actionable": True,
-            "message": f"pip install succeeded but import of {import_name} failed.",
+            "message": f"pip install failed (return code {result.returncode}): {result.stderr[:300]}",
         }
 
     except FileNotFoundError:

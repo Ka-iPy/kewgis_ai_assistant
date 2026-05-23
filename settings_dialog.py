@@ -6,9 +6,11 @@ from qgis.PyQt.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QGroupBox,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPushButton,
     QVBoxLayout,
 )
 
@@ -135,6 +137,9 @@ class SettingsDialog(QDialog):
         self.maptiler_key_edit = QLineEdit()
         self.maptiler_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.maptiler_key_edit.setPlaceholderText(self.tr("cloud.maptiler.com → API Key"))
+        self.pc_key_edit = QLineEdit()
+        self.pc_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pc_key_edit.setPlaceholderText(self.tr("planetarycomputer.microsoft.com → API Key (optional)"))
 
         ext_form = QFormLayout()
         ext_form.addRow(self.tr("Sentinel Hub Client ID:"), self.sh_client_id_edit)
@@ -143,6 +148,7 @@ class SettingsDialog(QDialog):
         ext_form.addRow(self.tr("Copernicus CDS Token:"), self.cds_key_edit)
         ext_form.addRow(self.tr("NOAA CDO Token:"), self.noaa_token_edit)
         ext_form.addRow(self.tr("MapTiler API Key:"), self.maptiler_key_edit)
+        ext_form.addRow(self.tr("Planetary Computer Key:"), self.pc_key_edit)
 
         ext_hint = QLabel(self.tr(
             "<i>Open-Meteo, NASA Earthdata search, IRI Data Library, and OSM tiles "
@@ -153,6 +159,32 @@ class SettingsDialog(QDialog):
 
         ext_group = QGroupBox(self.tr("External API Keys"))
         ext_group.setLayout(ext_form)
+
+        # --- GeoAI Plugin ---
+        self._geoai_status_label = QLabel()
+        self._geoai_status_label.setWordWrap(True)
+        self._update_geoai_status()
+
+        self._geoai_install_btn = QPushButton(self.tr("Open Plugin Manager…"))
+        self._geoai_install_btn.setToolTip(
+            self.tr("Opens the QGIS Plugin Manager so you can search for and install 'GeoAI'.")
+        )
+        self._geoai_install_btn.clicked.connect(self._open_plugin_manager)
+
+        self._geoai_refresh_btn = QPushButton(self.tr("Refresh Status"))
+        self._geoai_refresh_btn.clicked.connect(self._update_geoai_status)
+
+        geoai_btn_row = QHBoxLayout()
+        geoai_btn_row.addWidget(self._geoai_install_btn)
+        geoai_btn_row.addWidget(self._geoai_refresh_btn)
+        geoai_btn_row.addStretch()
+
+        geoai_form = QFormLayout()
+        geoai_form.addRow(self._geoai_status_label)
+        geoai_form.addRow(geoai_btn_row)
+
+        geoai_group = QGroupBox(self.tr("GeoAI Plugin (Deep Learning)"))
+        geoai_group.setLayout(geoai_form)
 
         # --- Buttons ---
         buttons = QDialogButtonBox(
@@ -165,6 +197,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(api_group)
         layout.addWidget(context_group)
         layout.addWidget(capability_group)
+        layout.addWidget(geoai_group)
         layout.addWidget(ext_group)
         layout.addWidget(buttons)
 
@@ -190,6 +223,49 @@ class SettingsDialog(QDialog):
         known_defaults = {v[1] for v in _PROVIDERS.values() if v[1]}
         if not current_model or current_model in known_defaults:
             self.model_edit.setText(model)
+
+    # ------------------------------------------------------------------
+    # GeoAI helpers
+    # ------------------------------------------------------------------
+
+    def _check_geoai_installed(self) -> bool:
+        """Check if the GeoAI plugin is installed and active."""
+        try:
+            from qgis.utils import active_plugins
+            return "geoai" in (active_plugins or [])
+        except Exception:
+            return False
+
+    def _update_geoai_status(self):
+        """Update the GeoAI status label."""
+        if self._check_geoai_installed():
+            self._geoai_status_label.setText(
+                '<b style="color:#2e7d32">✓ GeoAI plugin is installed and active.</b><br>'
+                '<i>Deep learning tools (SAM, DeepForest, etc.) are available.</i>'
+            )
+        else:
+            self._geoai_status_label.setText(
+                '<b style="color:#c62828">✗ GeoAI plugin is not installed.</b><br>'
+                '<i>Install it from the QGIS Plugin Manager to enable deep learning '
+                'tools (SAM, DeepForest, water detection, etc.).</i>'
+            )
+
+    def _open_plugin_manager(self):
+        """Open the QGIS Plugin Manager dialog."""
+        try:
+            from qgis.utils import iface
+            iface.actionManagePlugins().trigger()
+        except Exception:
+            QMessageBox.information(
+                self,
+                self.tr("GeoAI Plugin"),
+                self.tr(
+                    "Could not open the Plugin Manager automatically.\n\n"
+                    "Please open it manually:\n"
+                    "  Plugins → Manage and Install Plugins…\n\n"
+                    "Then search for 'GeoAI' and click Install."
+                ),
+            )
 
     # ------------------------------------------------------------------
     # Load / save
@@ -222,6 +298,7 @@ class SettingsDialog(QDialog):
         self.cds_key_edit.setText(self._settings.value("copernicus_cds_key", "", str))
         self.noaa_token_edit.setText(self._settings.value("noaa_cdo_token", "", str))
         self.maptiler_key_edit.setText(self._settings.value("maptiler_api_key", "", str))
+        self.pc_key_edit.setText(self._settings.value("planetary_computer_key", "", str))
         self._settings.endGroup()
         # Set combo AFTER loading all fields so _on_provider_changed
         # doesn't overwrite the saved endpoint/model.
@@ -250,5 +327,6 @@ class SettingsDialog(QDialog):
         self._settings.setValue("copernicus_cds_key", self.cds_key_edit.text())
         self._settings.setValue("noaa_cdo_token", self.noaa_token_edit.text())
         self._settings.setValue("maptiler_api_key", self.maptiler_key_edit.text())
+        self._settings.setValue("planetary_computer_key", self.pc_key_edit.text())
         self._settings.endGroup()
         self.accept()

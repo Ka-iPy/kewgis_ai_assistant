@@ -10,6 +10,7 @@ from typing import Any
 
 from .helpers import refresh_canvas
 from .registry import registry
+from .state import script_tracker
 
 
 # Patterns that remain blocked even in the broader scripting context.
@@ -108,6 +109,9 @@ def _tool_run_script(iface, args: dict[str, Any]) -> dict[str, Any]:
     violations = _validate_script(code)
     if violations:
         raise ValueError("Security violation:\n" + "\n".join(violations))
+
+    # Record the script for user review
+    script_tracker.add_script(code, description or "QGIS Script")
 
     # ── Allowed modules ───────────────────────────────────────────────
     # Broader than qgis_execute_python_code — allows os.path, tempfile, etc.
