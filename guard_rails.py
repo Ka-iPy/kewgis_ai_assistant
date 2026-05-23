@@ -74,6 +74,9 @@ SAFE_PROCESSING_PREFIXES = [
     "native:",
     "qgis:",
     "gdal:",
+    "grass7:",
+    "grass:",
+    "saga:",
 ]
 
 

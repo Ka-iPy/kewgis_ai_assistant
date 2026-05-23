@@ -87,6 +87,18 @@ Use the SIMPLEST tool that achieves the task:
   • "statistics for field X"               → qgis_layer_stats
   • "edit attribute on feature"            → qgis_update_feature_attributes
 
+  Environment Introspection
+  ─────────────────────────
+  • "what providers/algorithms are available?" / "list providers"
+      → qgis_introspect
+  • "search for flow accumulation tools" / "find GRASS algorithms" / "find r.watershed"
+      → qgis_search_algorithms  (searches by ID, name, group, or provider)
+
+  Independent Scripting
+  ─────────────────────
+  • "run a multi-step processing workflow" / "chain processing algorithms"
+      → qgis_run_script  (broader permissions than qgis_execute_python_code)
+
   Other
   ─────
   • "undo last change"    → qgis_revert_last_action
