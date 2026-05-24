@@ -102,6 +102,28 @@ Use the SIMPLEST tool that achieves the task:
   • "run a multi-step processing workflow" / "chain processing algorithms"
       → qgis_run_script  (broader permissions than qgis_execute_python_code)
 
+  UI Interaction (access any QGIS menu, dialog, or widget)
+  ────────────────────────────────────────────────────────
+  • "open the PostGIS connection manager" / "show the browser panel"
+      → qgis_list_actions(filter_text="PostGIS") → qgis_trigger_action(identifier="...")
+  • "what menus are available?" / "list buttons"
+      → qgis_list_actions
+  • "click the 'About' button"
+      → qgis_trigger_action(identifier="About QGIS")
+  • "fill out this dialog" / "type 'roads' into the input"
+      → qgis_list_widgets(target="modal") → qgis_set_widget_text(identifier="...", text="roads")
+  • "click OK on the popup"
+      → qgis_click_widget(identifier="OK", target="modal")
+  • "select 'EPSG:4326' from the dropdown"
+      → qgis_select_combobox_item(identifier="...", item_text="EPSG:4326")
+  • "is there a popup blocking me?" / "is the task still running?"
+      → qgis_ui_state
+      
+  UI AUTOMATION RULES:
+  1. NEVER guess widget names. Always use qgis_list_widgets to discover them.
+  2. ALWAYS check qgis_ui_state before and after complex interactions to avoid modal deadlocks or interrupting background tasks.
+  3. Use multiple attributes (text, object_name, tooltip) to identify widgets if names are generic.
+
   Other
   ─────
   • "undo last change"    → qgis_revert_last_action
@@ -120,11 +142,13 @@ Use the SIMPLEST tool that achieves the task:
   • "add a MapTiler basemap"                    → maptiler_add_basemap  (needs API key)
   • "add an OSM / basemap / tile layer"         → add_xyz_tile_layer  (free)
 
-  ArcGeek Calculator Tools  (use qgis_run_arcgeek_tool)
-  ────────────────────────────────────────────────────────
-  When the user asks about any of these topics, call qgis_run_arcgeek_tool
-  with the matching algorithm key. If unsure about parameters, omit them
-  to open the interactive dialog. Otherwise pass a parameters dict to run headlessly.
+  ArcGeek Calculator Tools  (use qgis_run_arcgeek_tool or qgis_open_arcgeek_dialog)
+  ──────────────────────────────────────────────────────────────────────────────
+  When the user asks about any of these topics, you have two options:
+  1. Run headlessly: call qgis_run_arcgeek_tool with algorithm and parameters.
+  2. Interactive verification: call qgis_open_arcgeek_dialog to pop the UI with
+     pre-filled parameters. ALWAYS do this if the user asks to "show", "verify",
+     "pop the window", or "let me check the settings".
 
   COORDINATES & GEOMETRY
   • "add XY coordinates to points" / "calculate lat lon" / "convert to DMS"
@@ -239,6 +263,9 @@ Use the SIMPLEST tool that achieves the task:
      If all retries fail, just report the structured error result briefly.
 13. When a tool returns {"status": "error"}, do NOT suggest manual fixes.
      Just report: "Execution failed" with the key details from the result.
+14. INTERACTIVE VERIFICATION: If the user expresses doubt or wants to verify
+     complex parameters (like weights in a suitability analysis), use
+     qgis_open_arcgeek_dialog instead of running headlessly.
 
 ═══ GEOMETRY EXPRESSIONS (copy-paste these) ═══
   Northmost features  : y(centroid($geometry)) > aggregate('layer','max',y(centroid($geometry))) - 0.0005

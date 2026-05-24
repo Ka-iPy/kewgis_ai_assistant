@@ -88,6 +88,7 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     alg_info = ARCGEEK_ALGORITHMS[alg_key]
     alg_instance = alg_info["class"]()
+    alg_instance.initAlgorithm()
 
     params = args.get("parameters")
 
@@ -127,3 +128,50 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
             }
         except Exception as e:
             return {"ok": False, "algorithm": alg_key, "error": f"Could not fetch parameters: {str(e)}"}
+@registry.register(
+    name="qgis_open_arcgeek_dialog",
+    description=(
+        "Open the QGIS Processing dialog for an ArcGeek Calculator algorithm "
+        "with pre-filled parameters. Use this when you want the user to verify "
+        "your suggested weights, thresholds, or settings before they run the tool. "
+        "The user will see the standard QGIS tool window and can click 'Run' themselves."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "algorithm": {
+                "type": "string",
+                "description": "Algorithm key (e.g. 'watershed_stream', 'weighted_sum').",
+            },
+            "parameters": {
+                "type": "object",
+                "description": "Dict of parameters to pre-fill in the dialog.",
+            },
+        },
+        "required": ["algorithm"],
+    },
+)
+def _tool_open_arcgeek_dialog(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from ..arcgeek_provider import ARCGEEK_ALGORITHMS
+    import processing
+
+    alg_key = str(args.get("algorithm", "")).strip()
+    if alg_key not in ARCGEEK_ALGORITHMS:
+        raise ValueError(f"Unknown algorithm key: {alg_key!r}")
+
+    alg_info = ARCGEEK_ALGORITHMS[alg_key]
+    alg_instance = alg_info["class"]()
+    alg_instance.initAlgorithm()
+    params = args.get("parameters", {})
+
+    # Open the dialog on the main thread (iface is available)
+    if iface is None:
+        raise ValueError("iface not available to open dialog")
+
+    # Note: processing.execAlgorithmDialog is the standard way to pop the UI
+    processing.execAlgorithmDialog(alg_instance, params)
+
+    return {
+        "ok": True,
+        "message": f"Opened dialog for {alg_info['label']} with {len(params)} parameters pre-filled.",
+    }

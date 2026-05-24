@@ -25,6 +25,8 @@ from . import suitability_tools  # noqa: F401
 from . import introspection_tools  # noqa: F401
 from . import scripting_tools  # noqa: F401
 from . import python_tools  # noqa: F401
+from . import ui_tools      # noqa: F401
+from . import ui_automation_tools # noqa: F401
 
 # 3) Public API (backwards-compatible with old qgis_tools.py consumers)
 TOOLS = registry.tools

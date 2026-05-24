@@ -346,25 +346,37 @@ def _tool_safe_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
 )
 def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     import processing
+    import re
+    from qgis.core import QgsMessageLog, Qgis
 
     layer = require_vector_layer(args["layer_name"])
-    output_name = str(args.get("output_name", "extracted"))
+    output_name = str(args.get("output_name", "extracted")).strip()
+    
+    # Sanitize output name for memory provider
+    output_name = re.sub(r"[^a-zA-Z0-0_]", "_", output_name)
 
-    result = processing.run(
-        "native:extractbyexpression",
-        {
-            "INPUT": layer,
-            "EXPRESSION": str(args["expression"]),
-            "OUTPUT": "memory:" + output_name,
-        },
-    )
+    try:
+        result = processing.run(
+            "native:extractbyexpression",
+            {
+                "INPUT": layer,
+                "EXPRESSION": str(args["expression"]),
+                "OUTPUT": "memory:" + output_name,
+            },
+        )
+        
+        out_layer = result["OUTPUT"]
+        if out_layer is None:
+            raise ValueError("Processing returned no output layer.")
+            
+        out_layer.setName(output_name)
+        QgsProject.instance().addMapLayer(out_layer)
+        refresh_canvas(iface)
 
-    out_layer = result["OUTPUT"]
-    out_layer.setName(output_name)
-    QgsProject.instance().addMapLayer(out_layer)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "count": out_layer.featureCount()}
+        return {"ok": True, "layer_name": output_name, "count": out_layer.featureCount()}
+    except Exception as e:
+        QgsMessageLog.logMessage(f"Extraction failed: {str(e)}", "GAIA", Qgis.MessageLevel.Critical)
+        return {"ok": False, "error": f"Could not extract features: {str(e)}"}
 
 
 # ── qgis_run_processing ──────────────────────────────────────────────
