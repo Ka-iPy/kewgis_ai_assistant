@@ -1,12 +1,16 @@
 import copy
 import html
 import json
+import os
+import re
+from datetime import datetime
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsDockWidget
 from qgis.PyQt.QtCore import QEvent, Qt, QTimer, pyqtSlot
 from qgis.PyQt.QtGui import QFont
 from qgis.PyQt.QtWidgets import (
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -407,12 +411,21 @@ class AiAssistantDock(QgsDockWidget):
         self.send_btn.clicked.connect(self._on_send)
         self.clear_btn = QPushButton(self.tr("Clear chat"))
         self.clear_btn.clicked.connect(self._clear_chat)
+        self.save_btn = QPushButton(self.tr("Save Chat"))
+        self.save_btn.setToolTip(self.tr("Export conversation to a Markdown file"))
+        self.save_btn.clicked.connect(self._save_chat)
+        self.save_btn.setEnabled(False)
+        self.load_btn = QPushButton(self.tr("Load Chat"))
+        self.load_btn.setToolTip(self.tr("Import conversation from a Markdown file"))
+        self.load_btn.clicked.connect(self._load_chat)
         self.scripts_btn = QPushButton(self.tr("View Used Scripts"))
         self.scripts_btn.clicked.connect(self._view_used_scripts)
         self.settings_btn = QPushButton(self.tr("Settings…"))
         self.settings_btn.clicked.connect(self._open_settings)
         row.addWidget(self.send_btn)
         row.addWidget(self.clear_btn)
+        row.addWidget(self.save_btn)
+        row.addWidget(self.load_btn)
         row.addWidget(self.scripts_btn)
         row.addStretch()
         row.addWidget(self.settings_btn)
@@ -562,6 +575,7 @@ class AiAssistantDock(QgsDockWidget):
         self._messages.clear()
         self.log.clear()
         self._hide_status()
+        self.save_btn.setEnabled(False)
 
     def _open_settings(self):
         dlg = SettingsDialog(self)
@@ -579,6 +593,127 @@ class AiAssistantDock(QgsDockWidget):
             
         dlg = UsedScriptsDialog(scripts, self)
         dlg.exec()
+
+    def _save_chat(self):
+        """Export the current conversation to a Markdown file."""
+        if not self._messages:
+            return
+
+        # Build Markdown content
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+        lines = [f"# GAIA-alpha Chat — {ts}\n"]
+        for msg in self._messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if role == "user":
+                lines.append(f"## 🧑 You\n\n{content}\n\n---\n")
+            elif role == "assistant" and content:
+                lines.append(f"## 🤖 Assistant\n\n{content}\n\n---\n")
+            # tool / system messages are internal — skip
+
+        md_text = "\n".join(lines)
+
+        default_name = f"gaia_chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            self.tr("Save Chat History"),
+            os.path.join(os.path.expanduser("~"), default_name),
+            self.tr("Markdown Files (*.md);;All Files (*)"),
+        )
+        if not path:
+            return  # user cancelled
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(md_text)
+            QMessageBox.information(
+                self,
+                self.tr("Save Chat"),
+                self.tr(f"Chat saved to:\n{path}"),
+            )
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                self.tr("Save Chat"),
+                self.tr(f"Failed to save:\n{exc}"),
+            )
+
+    def _load_chat(self):
+        """Import a previously saved Markdown chat file."""
+        # Don't allow loading while worker is running
+        if self._worker and self._worker.isRunning():
+            return
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr("Load Chat History"),
+            os.path.expanduser("~"),
+            self.tr("Markdown Files (*.md);;All Files (*)"),
+        )
+        if not path:
+            return  # user cancelled
+
+        # Warn if there is an existing conversation
+        if self._messages:
+            reply = QMessageBox.question(
+                self,
+                self.tr("Load Chat"),
+                self.tr(
+                    "Loading a file will replace the current conversation.\n"
+                    "Continue?"
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                self.tr("Load Chat"),
+                self.tr(f"Failed to read file:\n{exc}"),
+            )
+            return
+
+        # Parse the Markdown sections back into messages
+        # Split on ## headings that match our save format
+        section_pattern = re.compile(
+            r"^## (?:🧑 You|🤖 Assistant)\s*$", re.MULTILINE
+        )
+        parts = section_pattern.split(content)
+        headers = section_pattern.findall(content)
+
+        messages: list[dict] = []
+        for header, body in zip(headers, parts[1:]):
+            # Strip the trailing --- separator and whitespace
+            body = body.strip().removesuffix("---").strip()
+            if not body:
+                continue
+            if "You" in header:
+                messages.append({"role": "user", "content": body})
+            elif "Assistant" in header:
+                messages.append({"role": "assistant", "content": body})
+
+        if not messages:
+            QMessageBox.information(
+                self,
+                self.tr("Load Chat"),
+                self.tr("No conversation found in the file."),
+            )
+            return
+
+        # Replace current state
+        self._messages = messages
+        self.log.clear()
+        for msg in self._messages:
+            role = msg["role"]
+            who = "You" if role == "user" else "Assistant"
+            self._append_log(who, msg["content"])
+        self.save_btn.setEnabled(True)
 
     # ------------------------------------------------------------------
     # Cancel handler
@@ -619,6 +754,7 @@ class AiAssistantDock(QgsDockWidget):
 
         self._undo_idx = len(self._messages)
         self._messages.append({"role": "user", "content": text})
+        self.save_btn.setEnabled(True)
 
         system_prompt = _build_system_prompt(
             include_context=include_ctx,
@@ -695,6 +831,7 @@ class AiAssistantDock(QgsDockWidget):
     def _on_worker_finished(self, final_messages: list):
         """Worker completed successfully — update the internal messages."""
         self._messages = final_messages
+        self.save_btn.setEnabled(bool(self._messages))
 
     @pyqtSlot(str)
     def _on_worker_error(self, error_msg: str):
