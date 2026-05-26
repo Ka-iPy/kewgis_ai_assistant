@@ -382,6 +382,7 @@ class AiAssistantDock(QgsDockWidget):
 
         self.iface = iface
         self._messages: list[dict] = []
+        self._log_blocks: list[str] = []
         self._worker: AiWorker | None = None
         self._undo_idx: int = 0
         global AI_DOCK_INSTANCE
@@ -531,8 +532,6 @@ class AiAssistantDock(QgsDockWidget):
         if who == "Error":
             color = "#c62828"
 
-        # Wrap each message in a <div> so QTextBrowser doesn't carry over
-        # open list / block-level context from a previous append() call.
         header = f'<b style="color:{color}">{html.escape(who)}</b>'
         if who == "Assistant":
             from .markdown_renderer import markdown_to_html
@@ -541,7 +540,14 @@ class AiAssistantDock(QgsDockWidget):
         else:
             body = f"<pre style='white-space:pre-wrap'>{html.escape(text)}</pre>"
 
-        self.log.append(f"<div>{header}{body}</div><hr/>")
+        # Accumulate isolated HTML blocks and re-render the full document
+        # each time.  This avoids QTextBrowser.append() carrying over open
+        # block-level context (e.g. <ul>) from a previous message.
+        self._log_blocks.append(f"<div>{header}{body}</div><hr/>")
+        self.log.setHtml("".join(self._log_blocks))
+        # Scroll to bottom
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
 
     # --- Status bar helpers -----------------------------------------------
 
@@ -576,6 +582,7 @@ class AiAssistantDock(QgsDockWidget):
             self._worker.cancel()
             self._worker.wait(3000)
         self._messages.clear()
+        self._log_blocks.clear()
         self.log.clear()
         self._hide_status()
         self.save_btn.setEnabled(False)
@@ -711,6 +718,7 @@ class AiAssistantDock(QgsDockWidget):
 
         # Replace current state
         self._messages = messages
+        self._log_blocks.clear()
         self.log.clear()
         for msg in self._messages:
             role = msg["role"]
