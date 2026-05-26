@@ -530,15 +530,18 @@ class AiAssistantDock(QgsDockWidget):
             color = "#6a1b9a"
         if who == "Error":
             color = "#c62828"
-        self.log.append(f'<p><b style="color:{color}">{html.escape(who)}</b></p>')
 
+        # Wrap each message in a <div> so QTextBrowser doesn't carry over
+        # open list / block-level context from a previous append() call.
+        header = f'<b style="color:{color}">{html.escape(who)}</b>'
         if who == "Assistant":
             from .markdown_renderer import markdown_to_html
 
-            self.log.append(f"{markdown_to_html(text)}<hr/>")
+            body = markdown_to_html(text)
         else:
-            safe = html.escape(text)
-            self.log.append(f"<pre style='white-space:pre-wrap'>{safe}</pre><hr/>")
+            body = f"<pre style='white-space:pre-wrap'>{html.escape(text)}</pre>"
+
+        self.log.append(f"<div>{header}{body}</div><hr/>")
 
     # --- Status bar helpers -----------------------------------------------
 
