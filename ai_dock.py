@@ -277,7 +277,7 @@ Use the SIMPLEST tool that achieves the task:
 
 _ADVANCED_ADDENDUM = """\
 ═══ ADVANCED — Python execution ═══
-Use qgis_execute_python_code only for operations NOT covered by the specific tools above.
+Use qgis_execute_python_code only for operations NOT covered by the specific tools above or specifically asked to use it.
 Rules for the Python script:
   • iface, QgsProject, QgsVectorLayer, QgsFeature, QgsGeometry, QgsField, QgsFields,
     QgsExpression, QgsPointXY, QgsPoint, QgsRectangle, QgsWkbTypes, QgsSpatialIndex,
