@@ -94,10 +94,10 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     if params:
         # Run headlessly via processing.run()
-        import processing
+        from .run_context import run_processing
 
         try:
-            result = processing.run(alg_instance, params)
+            result = run_processing(alg_instance, params)
             refresh_canvas(iface)
             # Serialize result for the model (values may be layers/paths)
             safe_result = {}

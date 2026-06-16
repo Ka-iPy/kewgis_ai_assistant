@@ -81,6 +81,11 @@ class AiWorker(QThread):
         with self._cancel_lock:
             self._cancelled = True
 
+    def is_cancel_requested(self) -> bool:
+        """Thread-safe cancel flag for main-thread tools (processing, subprocess waits)."""
+        with self._cancel_lock:
+            return self._cancelled
+
     def deliver_tool_result(self, result_json: str):
         """Called from the main thread after executing a tool.
 
@@ -180,8 +185,17 @@ class AiWorker(QThread):
                             self._tool_mutex.lock()
                             self._tool_result = None
                             while self._tool_result is None:
-                                self._tool_cond.wait(self._tool_mutex)
-                            body = self._tool_result
+                                with self._cancel_lock:
+                                    if self._cancelled:
+                                        body = json.dumps(
+                                            {"ok": False, "error": "Cancelled by user."}
+                                        )
+                                        self._tool_mutex.unlock()
+                                        self.finished_error.emit("Cancelled by user.")
+                                        return
+                                self._tool_cond.wait(self._tool_mutex, 200)
+                            if self._tool_result is not None:
+                                body = self._tool_result
                             self._tool_mutex.unlock()
 
                     # Log tool result
