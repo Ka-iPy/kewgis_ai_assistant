@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
-from typing import Any
+from typing import Any, Callable, TypeVar
+
+_T = TypeVar("_T")
+_HTTP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+
+
+def _run_llm_off_gui(fn: Callable[..., _T], *args: Any, timeout: int = 180) -> _T:
+    """Run blocking LLM HTTP off the QGIS GUI thread."""
+    future = _HTTP_EXECUTOR.submit(fn, *args)
+    return future.result(timeout=timeout)
 
 
 # =====================================================================
@@ -87,7 +97,7 @@ class WorkflowAgent:
         self.api_key = api_key
         self.model = model
 
-    def plan(self, goal: str, context: str) -> list:
+    def _plan_llm(self, goal: str, context: str):
         from ..ai_client import chat_completion
 
         system_prompt = (
@@ -98,7 +108,10 @@ class WorkflowAgent:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"Goal: {goal}\nContext: {context}"},
         ]
-        result = chat_completion(self.url, self.api_key, self.model, messages)
+        return chat_completion(self.url, self.api_key, self.model, messages)
+
+    def plan(self, goal: str, context: str) -> list:
+        result = _run_llm_off_gui(self._plan_llm, goal, context)
         try:
             return json.loads(result.assistant_message.get("content", "[]"))
         except Exception:
@@ -111,7 +124,7 @@ class WorkflowAgent:
         args = step.get("args", {})
         return json.loads(execute_tool(tool, args, self.iface))
 
-    def verify(self, goal: str, history: list) -> bool:
+    def _verify_llm(self, goal: str, history: list):
         from ..ai_client import chat_completion
 
         system_prompt = (
@@ -122,24 +135,34 @@ class WorkflowAgent:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps({"goal": goal, "history": history})},
         ]
-        result = chat_completion(self.url, self.api_key, self.model, messages)
+        return chat_completion(self.url, self.api_key, self.model, messages)
+
+    def verify(self, goal: str, history: list) -> bool:
+        result = _run_llm_off_gui(self._verify_llm, goal, history)
         return "true" in result.assistant_message.get("content", "false").lower()
 
-    def replan(self, goal: str, history: list) -> list:
+    def _replan_llm(self, goal: str, history: list):
         from ..ai_client import chat_completion
 
-        system_prompt = "Previous plan failed. Generate a corrected plan. Return JSON list of steps."
+        system_prompt = (
+            "Previous plan failed. Generate a corrected plan. Return JSON list of steps."
+        )
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps({"goal": goal, "history": history})},
         ]
-        result = chat_completion(self.url, self.api_key, self.model, messages)
+        return chat_completion(self.url, self.api_key, self.model, messages)
+
+    def replan(self, goal: str, history: list) -> list:
+        result = _run_llm_off_gui(self._replan_llm, goal, history)
         try:
             return json.loads(result.assistant_message.get("content", "[]"))
         except Exception:
             return []
 
     def run(self, goal: str, context: str) -> dict:
+        from .run_context import is_cancel_requested, pump_gui_events
+
         history = []
         plan = self.plan(goal, context)
         if not plan:
@@ -147,10 +170,15 @@ class WorkflowAgent:
 
         for attempt in range(MAX_RETRIES):
             for step in plan[:MAX_STEPS]:
+                if is_cancel_requested():
+                    return {"ok": False, "error": "Cancelled by user.", "history": history}
+                pump_gui_events()
                 result = self.execute_step(step)
                 history.append({"step": step, "result": result})
                 if not result.get("ok", False):
                     break
+            if is_cancel_requested():
+                return {"ok": False, "error": "Cancelled by user.", "history": history}
             if self.verify(goal, history):
                 return {"ok": True, "steps": history}
             plan = self.replan(goal, history)

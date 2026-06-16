@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -250,12 +251,22 @@ class DeepForestSubprocessClient:
 
         thread = threading.Thread(target=_reader, daemon=True)
         thread.start()
-        thread.join(timeout_seconds)
+        deadline = time.monotonic() + max(1, int(timeout_seconds))
+        while thread.is_alive():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"DeepForest worker did not respond within {timeout_seconds}s"
+                )
+            thread.join(0.05)
+            try:
+                from qgis.PyQt.QtCore import QEventLoop
+                from qgis.PyQt.QtWidgets import QApplication
 
-        if thread.is_alive():
-            raise TimeoutError(
-                f"DeepForest worker did not respond within {timeout_seconds}s"
-            )
+                app = QApplication.instance()
+                if app is not None:
+                    app.processEvents(QEventLoop.AllEvents, 50)
+            except Exception:
+                pass
         if error[0] is not None:
             raise error[0]
 

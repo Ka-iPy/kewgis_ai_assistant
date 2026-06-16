@@ -345,9 +345,10 @@ def _tool_safe_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
     import re
     from qgis.core import QgsMessageLog, Qgis
+
+    from .run_context import run_processing
 
     layer = require_vector_layer(args["layer_name"])
     output_name = str(args.get("output_name", "extracted")).strip()
@@ -356,7 +357,7 @@ def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     output_name = re.sub(r"[^a-zA-Z0-0_]", "_", output_name)
 
     try:
-        result = processing.run(
+        result = run_processing(
             "native:extractbyexpression",
             {
                 "INPUT": layer,
@@ -395,13 +396,13 @@ def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_run_processing(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+    from .run_context import run_processing
 
     algorithm_id = str(args.get("algorithm_id", ""))
     if not algorithm_id:
         raise ValueError("algorithm_id is required")
 
-    result = processing.run(algorithm_id, args.get("params", {}))
+    result = run_processing(algorithm_id, args.get("params", {}))
     refresh_canvas(iface)
     return {"ok": True, "result": str(result)[:500]}
 

@@ -61,86 +61,19 @@ def _ensure_geoai_importable():
 
 
 def _ensure_venv_available():
-    """Use GeoAI's venv_manager to activate the managed environment.
+    """Check that the GeoAI venv exists (no install/torch in the QGIS process).
 
-    If the venv does not exist yet, creates it.
-    If packages are missing, attempts install (may be slow on first run).
+    Creating the venv or installing packages must be done from the GeoAI plugin UI.
+    Loading torch in QGIS's Python can freeze or crash the application.
     """
-    print("[GeoAI DEBUG] _ensure_venv_available called")
     try:
-        from geoai.core.venv_manager import (
-            VENV_DIR,
-            create_venv,
-            ensure_venv_packages_available,
-            install_dependencies,
-            venv_exists,
-        )
+        from geoai.core.venv_manager import venv_exists
 
-        print(f"[GeoAI DEBUG] VENV_DIR={VENV_DIR}")
-        print(f"[GeoAI DEBUG] venv_exists={venv_exists()}")
-
-        # Create venv if it doesn't exist.
         if not venv_exists():
-            print("[GeoAI DEBUG] Creating venv...")
-            logger.info("[GeoAI] Venv not found, auto-creating...")
-            success, msg = create_venv()
-            print(f"[GeoAI DEBUG] create_venv result: {success}, {msg}")
-            if not success:
-                logger.warning(f"[GeoAI] Venv creation failed: {msg}")
-                return False
-            logger.info(f"[GeoAI] Venv created: {msg}")
-
-        # Activate site-packages.
-        print("[GeoAI DEBUG] Activating venv site-packages...")
-        ensure_venv_packages_available()
-
-        # Check if key packages are installed.
-        try:
-            import torch  # noqa: F401
-
-            print("[GeoAI DEBUG] torch importable — packages OK")
-            logger.info("[GeoAI] Venv packages available (torch importable)")
-            return True
-        except ImportError:
-            print("[GeoAI DEBUG] torch NOT importable — need to install packages")
-
-        # Packages missing — install them.
-        print("[GeoAI DEBUG] Starting install_dependencies()...")
-        logger.info(
-            "[GeoAI] Installing dependencies (this may take several minutes)..."
-        )
-        try:
-            install_ok, install_msg = install_dependencies()
-            print(
-                f"[GeoAI DEBUG] install_dependencies result: {install_ok}, {install_msg}"
-            )
-            if not install_ok:
-                logger.warning(f"[GeoAI] Package install failed: {install_msg}")
-            else:
-                logger.info(f"[GeoAI] Package install succeeded: {install_msg}")
-        except Exception as ie:
-            print(f"[GeoAI DEBUG] install_dependencies exception: {ie}")
-            logger.warning(f"[GeoAI] Package install error: {ie}")
-
-        # Re-activate and verify.
-        ensure_venv_packages_available()
-        try:
-            import importlib
-
-            if "torch" in sys.modules:
-                importlib.reload(sys.modules["torch"])
-            else:
-                import torch  # noqa: F401
-            print("[GeoAI DEBUG] torch importable after install — SUCCESS")
-            logger.info("[GeoAI] Venv packages available after install")
-            return True
-        except ImportError:
-            print("[GeoAI DEBUG] torch STILL not importable after install — FAIL")
-            logger.warning("[GeoAI] Packages still not available after install")
+            logger.info("[GeoAI] Venv not found — install via GeoAI plugin settings.")
             return False
-
+        return True
     except Exception as e:
-        print(f"[GeoAI DEBUG] _ensure_venv_available exception: {e}")
         logger.warning(f"[GeoAI] _ensure_venv_available failed: {e}")
         return False
 
@@ -658,67 +591,68 @@ def geoai_vlm_query(
 
 
 def geoai_clear_gpu() -> dict[str, Any]:
-    """Clear GPU memory and release loaded AI models."""
+    """Clear GPU memory via GeoAI venv subprocess (never import torch in QGIS)."""
     import gc
+    import subprocess
 
     logger.info("[GeoAI] geoai_clear_gpu: Clearing GPU memory...")
 
-    cleared_items = []
-
-    try:
-        import torch
-    except ImportError:
-        torch = None
-
+    cleared_items: list[str] = []
     _clear_geoai_model_instances(cleared_items)
 
-    for _ in range(5):
+    for _ in range(3):
         gc.collect()
 
     memory_info = ""
-    if torch is not None and torch.cuda.is_available():
-        try:
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
-                torch.cuda.ipc_collect()
-            gc.collect()
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
-            cleared_items.append("CUDA cache")
+    try:
+        from geoai.core.venv_manager import get_venv_python_path, venv_exists
 
-            allocated = torch.cuda.memory_allocated() / 1024**2
-            reserved = torch.cuda.memory_reserved() / 1024**2
-            memory_info = f"\nGPU Memory: {allocated:.1f} MB allocated, {reserved:.1f} MB reserved"
-        except Exception as e:
-            memory_info = f"\nError clearing CUDA: {str(e)}"
-    elif (
-        torch is not None
-        and hasattr(torch, "backends")
-        and hasattr(torch.backends, "mps")
-        and torch.backends.mps.is_available()
-    ):
-        try:
-            if hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
-                torch.mps.synchronize()
-            if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
-                torch.mps.empty_cache()
-            gc.collect()
-            if hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
-                torch.mps.synchronize()
-            cleared_items.append("MPS cache")
-            memory_info = "\nApple Metal (MPS) cache cleared."
-        except Exception as e:
-            memory_info = f"\nError clearing MPS: {str(e)}"
-    elif torch is None:
-        memory_info = "\nPyTorch not loaded."
-    else:
-        memory_info = "\nNo CUDA or MPS accelerator available."
+        if venv_exists():
+            py = get_venv_python_path()
+            script = (
+                "import gc\n"
+                "try:\n"
+                " import torch\n"
+                "except ImportError:\n"
+                " print('no_torch')\n"
+                "else:\n"
+                " gc.collect()\n"
+                " if torch.cuda.is_available():\n"
+                "  torch.cuda.empty_cache()\n"
+                "  print('cuda')\n"
+                " elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():\n"
+                "  if hasattr(torch.mps, 'empty_cache'):\n"
+                "   torch.mps.empty_cache()\n"
+                "  print('mps')\n"
+                " else:\n"
+                "  print('cpu_only')\n"
+            )
+            proc = subprocess.run(
+                [py, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            tag = (proc.stdout or "").strip().splitlines()[-1] if proc.stdout else ""
+            if tag == "cuda":
+                cleared_items.append("CUDA cache (venv)")
+                memory_info = "\nCleared CUDA cache in GeoAI venv."
+            elif tag == "mps":
+                cleared_items.append("MPS cache (venv)")
+                memory_info = "\nCleared Apple MPS cache in GeoAI venv."
+            elif tag == "no_torch":
+                memory_info = "\nGeoAI venv has no PyTorch installed."
+            elif tag == "cpu_only":
+                memory_info = "\nPyTorch loaded (CPU only) in GeoAI venv."
+        else:
+            memory_info = "\nGeoAI venv not installed."
+    except Exception as e:
+        memory_info = f"\nGPU clear via venv skipped: {e}"
 
     if cleared_items:
         message = f"Cleared: {', '.join(cleared_items)}{memory_info}"
     else:
-        message = f"No active models to clear.{memory_info}"
+        message = f"No in-process models to clear.{memory_info}"
 
     logger.info(f"[GeoAI] GPU memory cleared: {message}")
     return {"status": "ok", "message": message}

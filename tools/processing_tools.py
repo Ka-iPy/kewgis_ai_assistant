@@ -8,6 +8,7 @@ from qgis.core import QgsProject
 
 from .helpers import refresh_canvas, require_layer, require_vector_layer
 from .registry import registry
+from .run_context import run_processing
 
 
 # ── qgis_clip ────────────────────────────────────────────────────────
@@ -27,13 +28,11 @@ from .registry import registry
     },
 )
 def _tool_clip(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
-
     inp = require_vector_layer(args["input_layer"])
     overlay = require_vector_layer(args["overlay_layer"])
     output_name = str(args.get("output_name", "clipped"))
 
-    result = processing.run(
+    result = run_processing(
         "native:clip",
         {
             "INPUT": inp,
@@ -71,8 +70,6 @@ def _tool_clip(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_dissolve(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
-
     layer = require_vector_layer(args["layer_name"])
     output_name = str(args.get("output_name", "dissolved"))
 
@@ -80,7 +77,7 @@ def _tool_dissolve(iface, args: dict[str, Any]) -> dict[str, Any]:
     if isinstance(field, str):
         field = [field]
 
-    result = processing.run(
+    result = run_processing(
         "native:dissolve",
         {
             "INPUT": layer,
@@ -117,7 +114,7 @@ def _tool_dissolve(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_merge_layers(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+
 
     names = args.get("layer_names", [])
     if not names or len(names) < 2:
@@ -126,7 +123,7 @@ def _tool_merge_layers(iface, args: dict[str, Any]) -> dict[str, Any]:
     layers = [require_vector_layer(n) for n in names]
     output_name = str(args.get("output_name", "merged"))
 
-    result = processing.run(
+    result = run_processing(
         "native:mergevectorlayers",
         {
             "LAYERS": layers,
@@ -163,13 +160,13 @@ def _tool_merge_layers(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_reproject_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+
 
     layer = require_vector_layer(args["layer_name"])
     target_crs = str(args["target_crs"])
     output_name = str(args.get("output_name", f"{layer.name()}_{target_crs.replace(':', '_')}"))
 
-    result = processing.run(
+    result = run_processing(
         "native:reprojectlayer",
         {
             "INPUT": layer,
@@ -215,7 +212,7 @@ def _tool_reproject_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_select_by_location(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+
 
     inp = require_vector_layer(args["input_layer"])
     intersect = require_vector_layer(args["intersect_layer"])
@@ -225,7 +222,7 @@ def _tool_select_by_location(iface, args: dict[str, Any]) -> dict[str, Any]:
         predicate = [predicate]
     method = int(args.get("method", 0))
 
-    processing.run(
+    run_processing(
         "native:selectbylocation",
         {
             "INPUT": inp,
@@ -265,7 +262,7 @@ def _tool_select_by_location(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_clip_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+
     import tempfile
     import os
 
@@ -276,7 +273,7 @@ def _tool_clip_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     out_path = os.path.join(tempfile.gettempdir(), f"{output_name}.tif")
 
-    processing.run(
+    run_processing(
         "gdal:cliprasterbymasklayer",
         {
             "INPUT": raster,
@@ -318,7 +315,7 @@ def _tool_clip_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_warp_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+
     import tempfile
     import os
 
@@ -328,7 +325,7 @@ def _tool_warp_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     out_path = os.path.join(tempfile.gettempdir(), f"{output_name}.tif")
 
-    processing.run(
+    run_processing(
         "gdal:warpreproject",
         {
             "INPUT": raster,
@@ -376,7 +373,7 @@ def _tool_warp_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_raster_calculator(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import processing
+
     import tempfile
     import os
 
@@ -392,7 +389,7 @@ def _tool_raster_calculator(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     out_path = os.path.join(tempfile.gettempdir(), f"{output_name}.tif")
 
-    processing.run(
+    run_processing(
         "qgis:rastercalculator",
         {
             "EXPRESSION": expression,

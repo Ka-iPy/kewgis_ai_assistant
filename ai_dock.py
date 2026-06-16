@@ -27,9 +27,10 @@ from .context_builder import build_project_context
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
 from .scripts_dialog import UsedScriptsDialog
 from .tools import SIMPLE_MODE_TOOLS, TOOLS, execute_tool
+from .tools.run_context import clear_active_worker, set_active_worker
 from .tools.state import script_tracker
 
-_MAX_TOOL_ROUNDS = 1000
+_MAX_TOOL_ROUNDS = 50
 _MAX_CONTEXT_MESSAGES = 20
 _MAX_TOOL_PAYLOAD = 2000
 AI_DOCK_INSTANCE = None
@@ -806,6 +807,7 @@ class AiAssistantDock(QgsDockWidget):
         self._worker.finished_error.connect(self._on_worker_error)
         self._worker.finished.connect(self._on_worker_thread_done)
 
+        set_active_worker(self._worker)
         self._worker.start()
 
     # ------------------------------------------------------------------
@@ -825,18 +827,35 @@ class AiAssistantDock(QgsDockWidget):
     @pyqtSlot(str, str, str)
     def _on_worker_tool_request(self, call_id: str, tool_name: str, args_json: str):
         """Execute a tool on the main thread (QGIS API safe), then return result."""
+        import time
+
+        from qgis.core import Qgis, QgsMessageLog
+
+        result = json.dumps({"ok": False, "error": "Tool did not complete"}, ensure_ascii=False)
+        t0 = time.monotonic()
         try:
-            args = json.loads(args_json) if args_json else {}
-            if not isinstance(args, dict):
+            try:
+                args = json.loads(args_json) if args_json else {}
+                if not isinstance(args, dict):
+                    args = {}
+            except json.JSONDecodeError:
                 args = {}
-        except json.JSONDecodeError:
-            args = {}
 
-        result = execute_tool(tool_name, args, self.iface)
-
-        # Send result back to worker
-        if self._worker:
-            self._worker.deliver_tool_result(result)
+            result = execute_tool(tool_name, args, self.iface)
+        except Exception as e:
+            result = json.dumps(
+                {"ok": False, "error": f"Tool slot error: {e}"},
+                ensure_ascii=False,
+            )
+        finally:
+            elapsed = time.monotonic() - t0
+            QgsMessageLog.logMessage(
+                f"Tool {tool_name!r} finished in {elapsed:.1f}s (call_id={call_id})",
+                "GAIA-alpha",
+                Qgis.Info,
+            )
+            if self._worker:
+                self._worker.deliver_tool_result(result)
 
     @pyqtSlot(list)
     def _on_worker_finished(self, final_messages: list):
@@ -852,6 +871,7 @@ class AiAssistantDock(QgsDockWidget):
 
     def _on_worker_thread_done(self):
         """Called when the QThread actually finishes (success or error)."""
+        clear_active_worker()
         self._hide_status()
         self.send_btn.setEnabled(True)
         self.input.setEnabled(True)
