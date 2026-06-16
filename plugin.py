@@ -529,8 +529,15 @@ class GaiaAlphaPlugin:
         self.arcgeek_actions.clear()
 
         # Processing provider
+        # The underlying C++ object may already have been destroyed (e.g. during
+        # a plugin reload or when QGIS is shutting down), in which case
+        # removeProvider() raises RuntimeError. Guard against that so the rest
+        # of unload() can still run cleanly.
         if self.provider is not None:
-            QgsApplication.processingRegistry().removeProvider(self.provider)
+            try:
+                QgsApplication.processingRegistry().removeProvider(self.provider)
+            except RuntimeError:
+                pass
             self.provider = None
 
         # GoToXY dialog
