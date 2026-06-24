@@ -14,3 +14,5 @@ homepage=https://g-a-i-a.netlify.app/
 tracker=https://github.com/Ka-iPy/kewgis_ai_assistant/issues
 repository=https://github.com/Ka-iPy/kewgis_ai_assistant/
 hasProcessingProvider=yes
+license=GPL version 2 or any later version
+license_full_text=LICENSE
