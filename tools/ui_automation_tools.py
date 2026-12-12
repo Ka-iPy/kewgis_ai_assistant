@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from qgis.PyQt.QtWidgets import QApplication, QWidget, QPushButton, QLineEdit, QComboBox, QCheckBox, QDialog, QAbstractButton
+from qgis.PyQt.QtWidgets import QApplication, QWidget, QComboBox
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtTest import QTest
 
@@ -46,7 +46,7 @@ def _tool_ui_state(iface, args: dict[str, Any]) -> dict[str, Any]:
         for task in task_manager.activeTasks():
             state["active_tasks"].append({
                 "description": task.description(),
-                "status": task.status(),
+                "status": getattr(task.status(), "value", task.status()),
                 "progress": task.progress()
             })
             
@@ -84,7 +84,7 @@ def _build_widget_tree(widget: QWidget, depth: int = 0, max_depth: int = 5) -> d
 
     children_data = []
     for child in widget.children():
-        if hasattr(child, "isVisible") and callable(child.isVisible) and child.isVisible():
+        if isinstance(child, QWidget) and child.isVisible():
             child_tree = _build_widget_tree(child, depth + 1, max_depth)
             if child_tree:
                 children_data.append(child_tree)
@@ -204,7 +204,7 @@ def _tool_click_widget(iface, args: dict[str, Any]) -> dict[str, Any]:
     if hasattr(widget, "click") and callable(widget.click):
         widget.click()
     else:
-        QTest.mouseClick(widget, Qt.LeftButton)
+        QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
         
     QApplication.processEvents() # Allow UI to update
     return {"ok": True, "message": f"Clicked widget '{args['identifier']}'."}
@@ -238,7 +238,7 @@ def _tool_set_widget_text(iface, args: dict[str, Any]) -> dict[str, Any]:
     if hasattr(widget, "setText") and callable(widget.setText):
         widget.setText(str(args["text"]))
         # Simulate Enter key to trigger editingFinished signals
-        QTest.keyClick(widget, Qt.Key_Return)
+        QTest.keyClick(widget, Qt.Key.Key_Return)
         QApplication.processEvents()
         return {"ok": True, "message": f"Set text on '{args['identifier']}'."}
     else:
@@ -270,7 +270,7 @@ def _tool_select_combobox_item(iface, args: dict[str, Any]) -> dict[str, Any]:
     if not widget.isEnabled() or not widget.isVisible():
         return {"ok": False, "error": f"Widget '{args['identifier']}' is disabled or invisible."}
 
-    if widget.__class__.__name__ == "QComboBox":
+    if isinstance(widget, QComboBox):
         index = widget.findText(str(args["item_text"]))
         if index >= 0:
             widget.setCurrentIndex(index)

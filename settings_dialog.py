@@ -165,11 +165,11 @@ class SettingsDialog(QDialog):
         self._geoai_status_label.setWordWrap(True)
         self._update_geoai_status()
 
-        self._geoai_install_btn = QPushButton(self.tr("Open Plugin Manager…"))
+        self._geoai_install_btn = QPushButton(self.tr("Open GeoAI Setup…"))
         self._geoai_install_btn.setToolTip(
-            self.tr("Opens the QGIS Plugin Manager so you can search for and install 'GeoAI'.")
+            self.tr("Open the bundled installer for the isolated GeoAI environment.")
         )
-        self._geoai_install_btn.clicked.connect(self._open_plugin_manager)
+        self._geoai_install_btn.clicked.connect(self._open_geoai_setup)
 
         self._geoai_refresh_btn = QPushButton(self.tr("Refresh Status"))
         self._geoai_refresh_btn.clicked.connect(self._update_geoai_status)
@@ -228,44 +228,29 @@ class SettingsDialog(QDialog):
     # GeoAI helpers
     # ------------------------------------------------------------------
 
-    def _check_geoai_installed(self) -> bool:
-        """Check if the GeoAI plugin is installed and active."""
-        try:
-            from qgis.utils import active_plugins
-            return "geoai" in (active_plugins or [])
-        except Exception:
-            return False
-
     def _update_geoai_status(self):
-        """Update the GeoAI status label."""
-        if self._check_geoai_installed():
-            self._geoai_status_label.setText(
-                '<b style="color:#2e7d32">✓ GeoAI plugin is installed and active.</b><br>'
-                '<i>Deep learning tools (SAM, DeepForest, etc.) are available.</i>'
-            )
-        else:
-            self._geoai_status_label.setText(
-                '<b style="color:#c62828">✗ GeoAI plugin is not installed.</b><br>'
-                '<i>Install it from the QGIS Plugin Manager to enable deep learning '
-                'tools (SAM, DeepForest, water detection, etc.).</i>'
-            )
-
-    def _open_plugin_manager(self):
-        """Open the QGIS Plugin Manager dialog."""
+        from .tools.dependency_manager import capabilities, _get_venv_python
         try:
-            from qgis.utils import iface
-            iface.actionManagePlugins().trigger()
-        except Exception:
-            QMessageBox.information(
-                self,
-                self.tr("GeoAI Plugin"),
-                self.tr(
-                    "Could not open the Plugin Manager automatically.\n\n"
-                    "Please open it manually:\n"
-                    "  Plugins → Manage and Install Plugins…\n\n"
-                    "Then search for 'GeoAI' and click Install."
-                ),
-            )
+            status = capabilities()
+            available = [key for key, missing in status.items() if not missing]
+            missing = [key for key, packages in status.items() if packages]
+            lines = [f"GeoAI Python — {_get_venv_python()}"]
+            if available:
+                lines.append("Packages detected for " + ", ".join(available))
+            if missing:
+                lines.append("Setup needed for " + ", ".join(missing))
+            lines.append("Model weights are checked at inference time.")
+            self._geoai_status_label.setText("\n".join(lines))
+        except Exception as exc:
+            self._geoai_status_label.setText(f"Unable to check GeoAI setup — {exc}")
+
+    def _open_geoai_setup(self):
+        setup = getattr(self.parent(), "setup_geoai", None)
+        if setup:
+            self.reject()
+            setup()
+        else:
+            QMessageBox.information(self, "GeoAI", "Open Plugins → GAIA → GeoAI Setup.")
 
     # ------------------------------------------------------------------
     # Load / save

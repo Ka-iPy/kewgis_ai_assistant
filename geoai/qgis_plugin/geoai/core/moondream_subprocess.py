@@ -10,7 +10,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -98,6 +97,8 @@ class MoondreamSubprocessClient:
                 env=env,
                 **popen_kwargs,
             )
+            if getattr(self, "on_started", None):
+                self.on_started(self.process)
 
             try:
                 self._request_locked(

@@ -6,14 +6,15 @@ from typing import Any
 
 from qgis.core import (
     QgsRuleBasedRenderer,
-    QgsSpatialIndex,
     QgsSymbol,
 )
 from qgis.PyQt.QtGui import QColor
 
-from .helpers import refresh_canvas, require_vector_layer, revert_renderer
+from .helpers import refresh_canvas, require_vector_layer, apply_renderer, apply_renderers
+from ..vector_edits import matching_ids, prepare_expression
+from .run_context import is_cancel_requested
 from .registry import registry
-from .state import tracker
+from .spatial import MEASUREMENT_CRS, measurement_crs, transformer, index_layer
 
 
 # ── qgis_highlight_features_by_proximity ─────────────────────────────
@@ -25,6 +26,7 @@ from .state import tracker
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "target_layers": {"type": ["string", "array"], "items": {"type": "string"}},
             "reference_layers": {
                 "type": ["string", "array"],
@@ -52,25 +54,32 @@ def _tool_highlight_features_by_proximity(
     t_layers = [require_vector_layer(n) for n in t_input]
     r_layers = [require_vector_layer(n) for n in r_input]
 
-    ref_indices = [(rl, QgsSpatialIndex(rl.getFeatures())) for rl in r_layers]
+    if not t_layers or not r_layers:
+        raise ValueError("Supply both target and reference layers")
+    if not QColor(color).isValid():
+        raise ValueError("Invalid highlight color")
+    if distance < 0:
+        raise ValueError("Distance must be nonnegative")
     total_highlighted = 0
+    changes = []
 
     for t_layer in t_layers:
+        crs = measurement_crs(t_layer, args)
+        project = transformer(t_layer, crs)
+        ref_indices = [(rl, index_layer(rl, crs)) for rl in r_layers]
         near_ids = []
         for feat in t_layer.getFeatures():
+            geom = project(feat)
             for r_layer, index in ref_indices:
                 same_layer = t_layer.id() == r_layer.id()
-                neighbors = index.nearestNeighbor(
-                    feat.geometry(), 2 if same_layer else 1, maxDistance=distance
-                )
-                if any(n != feat.id() or not same_layer for n in neighbors):
+                neighbors = index.nearestNeighbor(geom, 2 if same_layer else 1)
+                if any((n != feat.id() or not same_layer) and
+                       0 <= geom.distance(index.geometry(n)) <= distance for n in neighbors):
                     near_ids.append(feat.id())
                     break
 
         if near_ids:
             total_highlighted += len(near_ids)
-            saved_renderer = t_layer.renderer().clone()
-            tracker.push(revert_renderer, t_layer.name(), saved_renderer)
 
             filter_str = "$id IN (" + ",".join(str(i) for i in near_ids) + ")"
             root_rule = QgsRuleBasedRenderer.Rule(None)
@@ -86,9 +95,9 @@ def _tool_highlight_features_by_proximity(
                 QgsRuleBasedRenderer.Rule(sym_def, label="Others", filterExp="ELSE")
             )
 
-            t_layer.setRenderer(QgsRuleBasedRenderer(root_rule))
-            t_layer.triggerRepaint()
+            changes.append((t_layer, QgsRuleBasedRenderer(root_rule)))
 
+    apply_renderers(changes, "proximity highlighting")
     refresh_canvas(iface)
     return {"ok": True, "count": total_highlighted}
 
@@ -116,6 +125,7 @@ def _tool_color_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer = require_vector_layer(args["layer_name"])
     expression = str(args["expression"])
 
+    prepare_expression(layer, expression)
     sym_above = QgsSymbol.defaultSymbol(layer.geometryType())
     sym_above.setColor(QColor(str(args.get("color_above", "#ff0000"))))
 
@@ -125,7 +135,7 @@ def _tool_color_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     cat_above = QgsRendererCategory(1, sym_above, "Above threshold")
     cat_below = QgsRendererCategory(0, sym_below, "Below threshold")
 
-    layer.setRenderer(QgsCategorizedSymbolRenderer(expression, [cat_above, cat_below]))
+    apply_renderer(layer, QgsCategorizedSymbolRenderer(expression, [cat_above, cat_below]))
     layer.triggerRepaint()
     refresh_canvas(iface)
 
@@ -153,24 +163,16 @@ def _tool_style_features_by_expression(iface, args: dict[str, Any]) -> dict[str,
     expression = str(args["expression"])
     color = str(args.get("color", "#ff0000"))
 
-    current_sym = (
-        layer.renderer().symbol()
-        if layer.renderer()
-        else QgsSymbol.defaultSymbol(layer.geometryType())
-    )
-
+    if not QColor(color).isValid():
+        raise ValueError("Invalid color")
+    count = sum(1 for _ in matching_ids(layer, expression, is_cancel_requested))
+    renderer = layer.renderer()
+    current_sym = (renderer.symbol() if callable(getattr(renderer, "symbol", None))
+                   else QgsSymbol.defaultSymbol(layer.geometryType()))
     sym_matched = current_sym.clone()
     sym_matched.setColor(QColor(color))
     sym_default = current_sym.clone()
-
-    renderer = layer.renderer()
-
-    if isinstance(renderer, QgsRuleBasedRenderer):
-        root = renderer.rootRule().clone()
-        for child in list(root.children()):
-            root.removeChild(child)
-    else:
-        root = QgsRuleBasedRenderer.Rule(None)
+    root = QgsRuleBasedRenderer.Rule(None)
 
     matched_rule = QgsRuleBasedRenderer.Rule(sym_matched)
     matched_rule.setFilterExpression(expression)
@@ -178,18 +180,13 @@ def _tool_style_features_by_expression(iface, args: dict[str, Any]) -> dict[str,
     root.appendChild(matched_rule)
 
     else_rule = QgsRuleBasedRenderer.Rule(sym_default)
-    else_rule.setFilterExpression("")
+    else_rule.setIsElse(True)
     else_rule.setLabel("Other")
     root.appendChild(else_rule)
 
-    layer.setRenderer(QgsRuleBasedRenderer(root))
+    apply_renderer(layer, QgsRuleBasedRenderer(root))
     layer.triggerRepaint()
 
-    count = sum(
-        1
-        for f in layer.getFeatures()
-        if (hasattr(f, "evaluate") and f.evaluate(expression))
-    )
     refresh_canvas(iface)
 
     return {"ok": True, "layer_name": layer.name(), "color": color, "matched": count}
@@ -214,7 +211,9 @@ def _tool_apply_rule_based_style(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer = require_vector_layer(args["layer_name"])
     root_rule = QgsRuleBasedRenderer.Rule(None)
 
-    for r in args.get("rules", []):
+    if not args.get("rules"):
+        raise ValueError("At least one style rule is required")
+    for r in args["rules"]:
         symbol = QgsSymbol.defaultSymbol(layer.geometryType())
         if "color" in r:
             symbol.setColor(QColor(r["color"]))
@@ -222,12 +221,16 @@ def _tool_apply_rule_based_style(iface, args: dict[str, Any]) -> dict[str, Any]:
         rule = QgsRuleBasedRenderer.Rule(symbol)
 
         expr = r.get("filter_exp", r.get("expression", ""))
-        if expr != "ELSE":
+        if expr.strip().upper() == "ELSE":
+            rule.setIsElse(True)
+        elif expr:
+            prepare_expression(layer, expr)
             rule.setFilterExpression(expr)
+        rule.setLabel(str(r.get("label", expr)))
 
         root_rule.appendChild(rule)
 
-    layer.setRenderer(QgsRuleBasedRenderer(root_rule))
+    apply_renderer(layer, QgsRuleBasedRenderer(root_rule))
     layer.triggerRepaint()
     refresh_canvas(iface)
 
@@ -292,12 +295,9 @@ def _tool_apply_categorized_style(iface, args: dict[str, Any]) -> dict[str, Any]
             sym.setColor(QColor.fromHsl(hue, 200, 140))
         categories.append(QgsRendererCategory(val, sym, str(val)))
 
-    saved_renderer = layer.renderer().clone() if layer.renderer() else None
-    if saved_renderer:
-        tracker.push(revert_renderer, layer.name(), saved_renderer)
 
     renderer = QgsCategorizedSymbolRenderer(field_name, categories)
-    layer.setRenderer(renderer)
+    apply_renderer(layer, renderer)
     layer.triggerRepaint()
     refresh_canvas(iface)
 
@@ -339,7 +339,10 @@ def _tool_apply_categorized_style(iface, args: dict[str, Any]) -> dict[str, Any]
     },
 )
 def _tool_apply_graduated_style(iface, args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsGraduatedSymbolRenderer, QgsStyle
+    from qgis.core import (
+        QgsGraduatedSymbolRenderer, QgsStyle, QgsClassificationEqualInterval,
+        QgsClassificationQuantile, QgsClassificationJenks, QgsClassificationStandardDeviation,
+    )
 
     layer = require_vector_layer(args["layer_name"])
     field_name = str(args["field_name"])
@@ -351,14 +354,16 @@ def _tool_apply_graduated_style(iface, args: dict[str, Any]) -> dict[str, Any]:
     if idx < 0:
         raise ValueError(f"Field {field_name!r} not found on layer {layer.name()!r}")
 
-    mode_map = {
-        "equal_interval": QgsGraduatedSymbolRenderer.EqualInterval,
-        "quantile": QgsGraduatedSymbolRenderer.Quantile,
-        "natural_breaks": QgsGraduatedSymbolRenderer.Jenks,
-        "std_dev": QgsGraduatedSymbolRenderer.StdDev,
+    methods = {
+        "equal_interval": QgsClassificationEqualInterval,
+        "quantile": QgsClassificationQuantile,
+        "natural_breaks": QgsClassificationJenks,
+        "std_dev": QgsClassificationStandardDeviation,
     }
-    mode = mode_map.get(mode_str, QgsGraduatedSymbolRenderer.EqualInterval)
-
+    if mode_str not in methods or num_classes < 1:
+        raise ValueError("Choose a supported graduation method and a positive class count")
+    if not layer.fields().at(idx).isNumeric():
+        raise ValueError("Graduated styles require a numeric field")
     renderer = QgsGraduatedSymbolRenderer()
     renderer.setClassAttribute(field_name)
     renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()))
@@ -375,12 +380,12 @@ def _tool_apply_graduated_style(iface, args: dict[str, Any]) -> dict[str, Any]:
     if ramp:
         renderer.setSourceColorRamp(ramp)
 
-    saved_renderer = layer.renderer().clone() if layer.renderer() else None
-    if saved_renderer:
-        tracker.push(revert_renderer, layer.name(), saved_renderer)
 
-    layer.setRenderer(renderer)
-    renderer.updateClasses(layer, mode, num_classes)
+    renderer.setClassificationMethod(methods[mode_str]())
+    renderer.updateClasses(layer, num_classes)
+    if not renderer.ranges():
+        raise ValueError("No classes could be calculated")
+    apply_renderer(layer, renderer)
     layer.triggerRepaint()
     refresh_canvas(iface)
 

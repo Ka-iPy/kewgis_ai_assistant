@@ -5,16 +5,17 @@ from __future__ import annotations
 from typing import Any
 
 from qgis.core import (
-    QgsFeature,
     QgsField,
     QgsProject,
-    QgsSpatialIndex,
     QgsVectorLayer,
 )
-from qgis.PyQt.QtCore import QVariant
 
 from .helpers import QVARIANT, refresh_canvas, require_vector_layer
 from .registry import registry
+from .processing_outputs import publish_vector, processing_result, resolve_inputs
+from .run_context import run_processing, is_cancel_requested
+from .spatial import MEASUREMENT_CRS, distance_field, measurement_crs, transformer, index_layer, nearest
+from ..vector_edits import calculate_field, matching_ids
 
 
 # ── qgis_select_by_distance ──────────────────────────────────────────
@@ -26,9 +27,10 @@ from .registry import registry
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {"type": "string"},
             "target_layer": {"type": "string"},
-            "distance": {"type": "number"},
+            "distance": {"type": "number", "description": "Distance in metres."},
         },
         "required": ["layer_name", "target_layer", "distance"],
     },
@@ -36,31 +38,17 @@ from .registry import registry
 def _tool_select_by_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer = require_vector_layer(args["layer_name"])
     target = require_vector_layer(args["target_layer"])
-    distance = float(args.get("distance", 50.0))
-
-    index = QgsSpatialIndex(target.getFeatures())
-    target_by_id = {f.id(): f for f in target.getFeatures()}
-
-    selected_ids = []
-    for feat in layer.getFeatures():
-        geom = feat.geometry()
-        search_rect = geom.boundingBox()
-        search_rect.grow(distance)
-        candidate_ids = index.intersects(search_rect)
-        for nid in candidate_ids:
-            target_feat = target_by_id.get(nid)
-            if (
-                target_feat is not None
-                and target_feat.isValid()
-                and geom.distance(target_feat.geometry()) <= distance
-            ):
-                selected_ids.append(feat.id())
-                break
-
-    layer.selectByIds(selected_ids)
+    distance = float(args["distance"])
+    if distance < 0:
+        raise ValueError("Distance must be nonnegative")
+    crs = measurement_crs(layer, args)
+    index = index_layer(target, crs)
+    project = transformer(layer, crs)
+    selected = [feature.id() for feature in layer.getFeatures()
+                if nearest(index, project(feature)) <= distance]
+    layer.selectByIds(selected)
     refresh_canvas(iface)
-
-    return {"ok": True, "selected": len(selected_ids)}
+    return {"ok": True, "selected": len(selected), "measurement_crs": crs.authid(), "units": "m"}
 
 
 # ── qgis_buffer_layer ────────────────────────────────────────────────
@@ -72,8 +60,9 @@ def _tool_select_by_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {"type": "string"},
-            "distance": {"type": "number"},
+            "distance": {"type": "number", "description": "Distance in metres."},
             "output_name": {"type": "string"},
         },
         "required": ["layer_name", "distance"],
@@ -81,27 +70,20 @@ def _tool_select_by_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
 )
 def _tool_buffer_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer = require_vector_layer(args["layer_name"])
-    distance = float(args.get("distance", 10.0))
-    output_name = str(args.get("output_name", "buffer"))
-
-    buffer_layer = QgsVectorLayer(
-        "Polygon?crs=" + layer.crs().authid(), output_name, "memory"
-    )
-    prov = buffer_layer.dataProvider()
-    prov.addAttributes(list(layer.fields()))
-    buffer_layer.updateFields()
-
-    feats = []
-    for f in layer.getFeatures():
-        new_feat = QgsFeature(f)
-        new_feat.setGeometry(f.geometry().buffer(distance, 8))
-        feats.append(new_feat)
-
-    prov.addFeatures(feats)
-    QgsProject.instance().addMapLayer(buffer_layer)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name}
+    crs = measurement_crs(layer, args)
+    def reproject(source, target):
+        return run_processing("native:reprojectlayer", {
+            "INPUT": source, "TARGET_CRS": target, "OUTPUT": "memory:"
+        })["OUTPUT"]
+    source = reproject(layer, crs) if layer.crs() != crs else layer
+    out = run_processing("native:buffer", {
+        "INPUT": source, "DISTANCE": float(args["distance"]), "SEGMENTS": 8,
+        "DISSOLVE": False, "OUTPUT": "memory:"
+    })["OUTPUT"]
+    if layer.crs() != crs:
+        out = reproject(out, layer.crs())
+    result = publish_vector(iface, out, str(args.get("output_name", "buffer")))
+    return dict(result, measurement_crs=crs.authid(), units="m")
 
 
 # ── qgis_intersection ────────────────────────────────────────────────
@@ -121,30 +103,14 @@ def _tool_buffer_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_intersection(iface, args: dict[str, Any]) -> dict[str, Any]:
-    la = require_vector_layer(args["layer_a"])
-    lb = require_vector_layer(args["layer_b"])
-    output_name = str(args.get("output_name", "intersection"))
-
-    out_layer = QgsVectorLayer(
-        "Polygon?crs=" + la.crs().authid(), output_name, "memory"
-    )
-    prov = out_layer.dataProvider()
-
-    feats = []
-    for fa in la.getFeatures():
-        for fb in lb.getFeatures():
-            if fa.geometry().intersects(fb.geometry()):
-                geom = fa.geometry().intersection(fb.geometry())
-                if not geom.isEmpty() and not geom.isNull():
-                    f = QgsFeature(fa)
-                    f.setGeometry(geom)
-                    feats.append(f)
-
-    prov.addFeatures(feats)
-    QgsProject.instance().addMapLayer(out_layer)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "features": len(feats)}
+    a = require_vector_layer(args["layer_a"])
+    b = require_vector_layer(args["layer_b"])
+    if not a.crs().isValid() or not b.crs().isValid():
+        raise ValueError("Both layers need a valid CRS")
+    out = run_processing("native:intersection", {
+        "INPUT": a, "OVERLAY": b, "OVERLAY_FIELDS_PREFIX": "overlay_", "OUTPUT": "memory:"
+    })["OUTPUT"]
+    return publish_vector(iface, out, str(args.get("output_name", "intersection")))
 
 
 # ── qgis_add_field_and_calculate ─────────────────────────────────────
@@ -177,59 +143,16 @@ def _tool_intersection(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_add_field_and_calculate(iface, args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import (
-        QgsExpression,
-        QgsExpressionContext,
-        QgsExpressionContextUtils,
-    )
-
     layer = require_vector_layer(args["layer_name"])
-    field_name = str(args["field_name"])
-    expression_str = str(args["expression"])
-    ftype_str = str(args.get("field_type", "double")).lower()
-    ftype = QVARIANT.get(ftype_str, QVariant.Double)
-
-    expr = QgsExpression(expression_str)
-    if expr.hasParserError():
-        raise ValueError(f"Invalid QGIS expression: {expr.parserErrorString()}")
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(field_name, ftype)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(field_name)
-    if idx < 0:
-        layer.rollBack()
-        raise ValueError(f"Field '{field_name}' could not be created")
-
-    ctx = QgsExpressionContext()
-    ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
-
-    errors = 0
-    for feat in layer.getFeatures():
-        ctx.setFeature(feat)
-        value = expr.evaluate(ctx)
-        if expr.hasEvalError():
-            value = None
-            errors += 1
-        layer.changeAttributeValue(feat.id(), idx, value)
-
-    if not layer.commitChanges():
-        err = layer.commitError() or "commitChanges failed"
-        layer.rollBack()
-        raise ValueError(err)
-
-    layer.triggerRepaint()
+    name = str(args["field_name"])
+    kind = str(args.get("field_type", "double")).lower()
+    if kind not in QVARIANT:
+        raise ValueError("Unsupported field type")
+    count = calculate_field(layer, QgsField(name, QVARIANT[kind]), str(args["expression"]),
+                            is_cancel_requested)
     refresh_canvas(iface)
-
-    return {
-        "ok": True,
-        "field_name": field_name,
-        "field_type": ftype_str,
-        "features_updated": layer.featureCount(),
-        "eval_errors": errors,
-    }
+    return {"ok": True, "field_name": name, "field_type": kind,
+            "features_updated": count, "eval_errors": 0}
 
 
 # ── qgis_nearest_join ────────────────────────────────────────────────
@@ -241,6 +164,7 @@ def _tool_add_field_and_calculate(iface, args: dict[str, Any]) -> dict[str, Any]
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "source_layer": {"type": "string"},
             "target_layer": {"type": "string"},
             "field_name": {"type": "string"},
@@ -249,33 +173,9 @@ def _tool_add_field_and_calculate(iface, args: dict[str, Any]) -> dict[str, Any]
     },
 )
 def _tool_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
-    src = require_vector_layer(args["source_layer"])
-    tgt = require_vector_layer(args["target_layer"])
-    field_name = str(args.get("field_name", "nearest_dist"))
-
-    index = QgsSpatialIndex(tgt.getFeatures())
-
-    if not src.startEditing():
-        raise ValueError("Could not start editing source layer")
-
-    src.dataProvider().addAttributes([QgsField(field_name, QVariant.Double)])
-    src.updateFields()
-    idx = src.fields().indexFromName(field_name)
-
-    for f in src.getFeatures():
-        pt = f.geometry().asPoint()
-        if pt:
-            nearest_id = index.nearestNeighbor(pt, 1)[0]
-            nearest_feat = tgt.getFeature(nearest_id)
-            if nearest_feat.isValid():
-                dist = f.geometry().distance(nearest_feat.geometry())
-                src.changeAttributeValue(f.id(), idx, dist)
-
-    src.commitChanges()
-    src.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "field_name": field_name}
+    field = str(args.get("field_name", "nearest_dist"))
+    result = distance_field(iface, args, args["source_layer"], args["target_layer"], field)
+    return dict(result, field_name=field)
 
 
 # ── qgis_safe_nearest_join ───────────────────────────────────────────
@@ -287,6 +187,7 @@ def _tool_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "source_layer": {"type": "string"},
             "target_layer": {"type": "string"},
             "field_name": {"type": "string"},
@@ -295,37 +196,9 @@ def _tool_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_safe_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
-    src = require_vector_layer(args["source_layer"])
-    tgt = require_vector_layer(args["target_layer"])
-    field_name = str(args.get("field_name", "nearest_dist"))
-
-    index = QgsSpatialIndex(tgt.getFeatures())
-
-    if not src.startEditing():
-        raise ValueError("Could not start editing source layer")
-
-    src.dataProvider().addAttributes([QgsField(field_name, QVariant.Double)])
-    src.updateFields()
-    idx = src.fields().indexFromName(field_name)
-
-    for f in src.getFeatures():
-        geom = f.geometry()
-        if geom.type() != 0:
-            geom = geom.centroid()
-
-        pt = geom.asPoint()
-        if pt:
-            nearest_id = index.nearestNeighbor(pt, 1)[0]
-            nearest_feat = tgt.getFeature(nearest_id)
-            if nearest_feat.isValid():
-                dist = f.geometry().distance(nearest_feat.geometry())
-                src.changeAttributeValue(f.id(), idx, dist)
-
-    src.commitChanges()
-    src.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "field_name": field_name}
+    field = str(args.get("field_name", "nearest_dist"))
+    result = distance_field(iface, args, args["source_layer"], args["target_layer"], field)
+    return dict(result, field_name=field)
 
 
 # ── qgis_extract_by_expression ────────────────────────────────────────
@@ -345,39 +218,13 @@ def _tool_safe_nearest_join(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import re
-    from qgis.core import QgsMessageLog, Qgis
-
-    from .run_context import run_processing
-
     layer = require_vector_layer(args["layer_name"])
     output_name = str(args.get("output_name", "extracted")).strip()
-    
-    # Sanitize output name for memory provider
-    output_name = re.sub(r"[^a-zA-Z0-0_]", "_", output_name)
-
-    try:
-        result = run_processing(
-            "native:extractbyexpression",
-            {
-                "INPUT": layer,
-                "EXPRESSION": str(args["expression"]),
-                "OUTPUT": "memory:" + output_name,
-            },
-        )
-        
-        out_layer = result["OUTPUT"]
-        if out_layer is None:
-            raise ValueError("Processing returned no output layer.")
-            
-        out_layer.setName(output_name)
-        QgsProject.instance().addMapLayer(out_layer)
-        refresh_canvas(iface)
-
-        return {"ok": True, "layer_name": output_name, "count": out_layer.featureCount()}
-    except Exception as e:
-        QgsMessageLog.logMessage(f"Extraction failed: {str(e)}", "GAIA", Qgis.MessageLevel.Critical)
-        return {"ok": False, "error": f"Could not extract features: {str(e)}"}
+    result = run_processing("native:extractbyexpression", {
+        "INPUT": layer, "EXPRESSION": str(args["expression"]), "OUTPUT": "memory:",
+    })
+    output = publish_vector(iface, result.get("OUTPUT"), output_name)
+    return dict(output, count=output["features"])
 
 
 # ── qgis_run_processing ──────────────────────────────────────────────
@@ -396,15 +243,14 @@ def _tool_extract_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_run_processing(iface, args: dict[str, Any]) -> dict[str, Any]:
-    from .run_context import run_processing
+    from qgis.core import QgsApplication
 
     algorithm_id = str(args.get("algorithm_id", ""))
-    if not algorithm_id:
-        raise ValueError("algorithm_id is required")
-
-    result = run_processing(algorithm_id, args.get("params", {}))
-    refresh_canvas(iface)
-    return {"ok": True, "result": str(result)[:500]}
+    algorithm = QgsApplication.processingRegistry().algorithmById(algorithm_id)
+    if algorithm is None:
+        raise ValueError(f"Unknown processing algorithm {algorithm_id!r}")
+    params = resolve_inputs(algorithm, args.get("params", {}))
+    return processing_result(iface, run_processing(algorithm_id, params))
 
 
 # ── qgis_layer_stats ─────────────────────────────────────────────────
@@ -466,7 +312,8 @@ def _tool_layer_stats(iface, args: dict[str, Any]) -> dict[str, Any]:
 )
 def _tool_select_by_expression(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer = require_vector_layer(args["layer_name"])
-    layer.selectByExpression(str(args["expression"]))
+    selected = list(matching_ids(layer, str(args["expression"]), is_cancel_requested))
+    layer.selectByIds(selected)
     refresh_canvas(iface)
 
     return {
@@ -598,7 +445,8 @@ def _tool_geometry_info(iface, args: dict[str, Any]) -> dict[str, Any]:
 
     da = QgsDistanceArea()
     da.setSourceCrs(layer.crs(), QgsProject.instance().transformContext())
-    da.setEllipsoid(QgsProject.instance().ellipsoid())
+    if not layer.crs().isValid() or not da.setEllipsoid(layer.crs().ellipsoidAcronym()):
+        raise ValueError("Layer needs a valid measurement ellipsoid")
 
     is_polygon = layer.geometryType() == QgsWkbTypes.PolygonGeometry
     is_line = layer.geometryType() == QgsWkbTypes.LineGeometry
@@ -638,6 +486,7 @@ def _tool_geometry_info(iface, args: dict[str, Any]) -> dict[str, Any]:
         "layer_name": layer.name(),
         "crs": layer.crs().authid(),
         "feature_count": len(details),
+        "length_units": "m", "area_units": "m²",
         "features": details,
     }
 

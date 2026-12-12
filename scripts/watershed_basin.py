@@ -3,13 +3,11 @@ from qgis.core import (QgsProcessingAlgorithm, QgsProcessingParameterRasterLayer
                        QgsWkbTypes, QgsField, QgsVectorLayer, QgsFeatureSink,
                        QgsProcessing, QgsProcessingParameterVectorLayer,
                        QgsProcessingException, QgsMessageLog, Qgis,
-                       QgsProcessingParameterNumber, QgsRasterLayer, QgsSnappingConfig,
+                       QgsProcessingParameterNumber, QgsRasterLayer,
                        QgsProcessingParameterBoolean, QgsFeature, QgsGeometry,
-                       QgsPointXY, QgsSpatialIndex, QgsFields)
+                       QgsPointXY)
 from qgis.PyQt.QtCore import QVariant, QCoreApplication
-from qgis.utils import iface
 import processing
-from collections import deque
 import math
 import os
 import tempfile
@@ -24,28 +22,6 @@ class WatershedBasinDelineationAlgorithm(QgsProcessingAlgorithm):
     SMOOTH_OFFSET = 'SMOOTH_OFFSET'
     CALC_LONGEST_PATH = 'CALC_LONGEST_PATH'
     MAX_RASTER_SIZE = 100000000
-
-    def __init__(self):
-        super().__init__()
-        self.activate_snapping()
-
-    def activate_snapping(self):
-        snapping_config = iface.mapCanvas().snappingUtils().config()
-        snapping_config.setEnabled(True)
-        try:
-            snapping_config.setTypeFlag(QgsSnappingConfig.VertexFlag | QgsSnappingConfig.SegmentFlag)
-        except TypeError:
-            snapping_config.setType(QgsSnappingConfig.Vertex | QgsSnappingConfig.Segment)
-        iface.mapCanvas().snappingUtils().setConfig(snapping_config)
-
-    def deactivate_snapping(self):
-        snapping_config = iface.mapCanvas().snappingUtils().config()
-        snapping_config.setEnabled(False)
-        try:
-            snapping_config.setTypeFlag(QgsSnappingConfig.VertexFlag | QgsSnappingConfig.SegmentFlag)
-        except TypeError:
-            snapping_config.setType(QgsSnappingConfig.Vertex | QgsSnappingConfig.Segment)
-        iface.mapCanvas().snappingUtils().setConfig(snapping_config)
 
     def get_points(self, geometry):
         if geometry.type() == QgsWkbTypes.LineGeometry:
@@ -764,9 +740,6 @@ class WatershedBasinDelineationAlgorithm(QgsProcessingAlgorithm):
     def canCancel(self):
         return True
         
-    def onClose(self):
-        self.deactivate_snapping()
-        super().onClose()
 
     def initAlgorithm(self, config=None):
         self.addParameter(QgsProcessingParameterRasterLayer(self.INPUT_DEM, 'Input DEM'))

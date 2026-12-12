@@ -57,7 +57,7 @@ def _summarize_layers(parts: list[str], include_fields: bool = True) -> None:
     active = iface.activeLayer() if iface else None
 
     for layer in layers:
-        name = layer.name()
+        name = f"{layer.name()} [id={layer.id()}]"
         is_active = layer == active
         is_visible = _layer_visibility(layer)
 

@@ -2,49 +2,46 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
-from typing import Any, Callable, TypeVar
+import math
 
-_T = TypeVar("_T")
-_HTTP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+from .background import run_io
 
-
-def _run_llm_off_gui(fn: Callable[..., _T], *args: Any, timeout: int = 180) -> _T:
-    """Run blocking LLM HTTP off the QGIS GUI thread."""
-    future = _HTTP_EXECUTOR.submit(fn, *args)
-    return future.result(timeout=timeout)
-
-
-# =====================================================================
 # Action Tracker (undo support)
 # =====================================================================
 
 
 class ActionTracker:
-    """Helper to track state for undo operations."""
+    """Keep verified inverses only for consecutive undoable operations."""
 
     def __init__(self):
-        self.history: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
-        self._is_undoing = False
+        self.history = []
+        self.version = 0
 
-    def push(self, revert_func: Any, *args: Any, **kwargs: Any) -> None:
-        if self._is_undoing:
-            return
-        self.history.append((revert_func, args, kwargs))
+    def clear(self):
+        self.history.clear()
+        self.version += 1
 
-    def pop_and_undo(self) -> tuple[bool, str]:
+    def push(self, label, revert, *args):
+        self.history.append((label, revert, args))
+        del self.history[:-50]
+        self.version += 1
+
+    @property
+    def latest(self):
+        return self.history[-1][0] if self.history else None
+
+    def pop_and_undo(self):
         if not self.history:
-            return False, "Nothing to revert."
-        self._is_undoing = True
-        revert_func, args, kwargs = self.history.pop()
+            return False, "No reversible Gaia action in the current project."
+        label, revert, args = self.history[-1]
         try:
-            revert_func(*args, **kwargs)
-            return True, "Last action successfully reverted."
-        except Exception as e:
-            return False, f"Revert failed: {str(e)}"
-        finally:
-            self._is_undoing = False
+            revert(*args)
+        except Exception as exc:
+            return False, f"Could not undo {label}: {exc}"
+        self.history.pop()
+        self.version += 1
+        return True, f"Reverted {label}."
 
 
 tracker = ActionTracker()
@@ -82,105 +79,173 @@ class ScriptTracker:
 script_tracker = ScriptTracker()
 
 MAX_STEPS = 8
-MAX_RETRIES = 2
 
 
-# =====================================================================
-# Workflow Agent
-# =====================================================================
+_LAYER_OUTPUTS = {
+    "geoai_detect_trees",
+    "geoai_detect_water",
+    "geoai_segment",
+    "geoai_fetch_satellite_imagery",
+    "qgis_buffer_layer",
+    "qgis_intersection",
+    "qgis_erase",
+    "qgis_clip",
+    "qgis_dissolve",
+    "qgis_merge_layers",
+    "qgis_reproject_layer",
+    "qgis_extract_by_expression",
+    "qgis_create_memory_layer",
+    "qgis_raster_calculator",
+    "qgis_clip_raster",
+    "qgis_warp_raster",
+}
+
+
+def _validate_value(value, spec, location):
+    """Check nested fields, arrays, enums and bounds before the first edit."""
+    kind = spec.get("type")
+    actual = {
+        str: "string",
+        list: "array",
+        dict: "object",
+        bool: "boolean",
+        int: "integer",
+        float: "number",
+        type(None): "null",
+    }.get(type(value))
+    kinds = kind if isinstance(kind, list) else [kind]
+    if kind and actual not in kinds and not (actual == "integer" and "number" in kinds):
+        raise ValueError(f"Invalid type for {location}")
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError(f"Invalid value for {location}")
+    if actual in ("integer", "number"):
+        if (
+            not math.isfinite(value)
+            or value < spec.get("minimum", -math.inf)
+            or value > spec.get("maximum", math.inf)
+        ):
+            raise ValueError(f"Invalid number for {location}")
+    if actual == "array":
+        if not spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", math.inf):
+            raise ValueError(f"Invalid number of items for {location}")
+        for i, item in enumerate(value):
+            _validate_value(item, spec.get("items", {}), f"{location}[{i}]")
+    if actual == "object":
+        missing = set(spec.get("required", ())) - set(value)
+        if missing:
+            raise ValueError(f"Missing arguments for {location}: {sorted(missing)}")
+        properties = spec.get("properties", {})
+        additional = spec.get("additionalProperties", True)
+        for name, item in value.items():
+            rule = properties.get(name, additional)
+            if rule is False:
+                raise ValueError(f"Unknown argument {name} for {location}")
+            if isinstance(rule, dict):
+                _validate_value(item, rule, f"{location}.{name}")
+
+
+def _check_output(tool, result):
+    if not result["ok"] or tool not in _LAYER_OUTPUTS:
+        return result
+    if result.get("no_detections") and result.get("features") == 0:
+        return result
+    from qgis.core import QgsProject
+
+    key = result.get("layer_id")
+    layer = QgsProject.instance().mapLayer(key) if isinstance(key, str) else None
+    if layer is None or not layer.isValid():
+        return dict(result, ok=False, error="The expected output layer was not registered")
+    return result
 
 
 class WorkflowAgent:
-    def __init__(self, iface, url, api_key, model):
+    """Validate complete plans before applying any step. Never replay completed edits."""
+
+    def __init__(self, iface, url, api_key, model, provider="OpenAI"):
+        from . import TOOLS
+
         self.iface = iface
         self.url = url
         self.api_key = api_key
         self.model = model
+        self.provider = provider
+        self.schemas = {
+            item["function"]["name"]: item["function"]["parameters"]
+            for item in TOOLS
+            if item["function"]["name"] != "qgis_plan_and_execute"
+        }
 
-    def _plan_llm(self, goal: str, context: str):
+    def _request(self, instruction, payload):
         from ..ai_client import chat_completion
 
-        system_prompt = (
-            "You are a GIS planner. Break the goal into steps using available tools. "
-            "Return JSON list of steps: [{tool, args, description}]"
-        )
         messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Goal: {goal}\nContext: {context}"},
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
-        return chat_completion(self.url, self.api_key, self.model, messages)
+        response = run_io(
+            chat_completion, self.url, self.api_key, self.model, messages, provider=self.provider
+        )
+        content = response.assistant_message.get("content") or ""
+        return content.strip()
 
-    def plan(self, goal: str, context: str) -> list:
-        result = _run_llm_off_gui(self._plan_llm, goal, context)
-        try:
-            return json.loads(result.assistant_message.get("content", "[]"))
-        except Exception:
-            return []
+    def plan(self, goal, context):
+        text = self._request(
+            f"Return only a JSON list of 1 to {MAX_STEPS} steps with tool, args and description. "
+            "Choose only from the given tool schemas. Provide concrete output layer names "
+            "for later steps. Do not include the planning tool.",
+            {"goal": goal, "context": context, "tools": self.schemas},
+        )
+        return json.loads(text)
 
-    def execute_step(self, step: dict) -> dict:
+    def validate(self, steps):
+        if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
+            raise ValueError(f"Plan must contain 1 to {MAX_STEPS} steps")
+        for step in steps:
+            if not isinstance(step, dict) or step.get("tool") not in self.schemas:
+                raise ValueError("Unknown or recursive tool in plan")
+            schema = self.schemas[step["tool"]]
+            args = step.get("args", {})
+            if not isinstance(args, dict):
+                raise ValueError("Each step requires an arguments object")
+            _validate_value(args, dict(schema, additionalProperties=False), step["tool"])
+
+    def execute_step(self, step):
         from . import execute_tool
 
-        tool = step.get("tool")
-        args = step.get("args", {})
-        return json.loads(execute_tool(tool, args, self.iface))
+        return json.loads(execute_tool(step["tool"], step.get("args", {}), self.iface))
 
-    def _verify_llm(self, goal: str, history: list):
-        from ..ai_client import chat_completion
-
-        system_prompt = (
-            "You are a GIS QA system. Answer ONLY true or false. "
-            "Did the steps achieve the goal?"
+    def verify(self, goal, history):
+        text = self._request(
+            "Return only true or false. Did these completed actions achieve the goal?",
+            {"goal": goal, "history": history},
         )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps({"goal": goal, "history": history})},
-        ]
-        return chat_completion(self.url, self.api_key, self.model, messages)
+        return text.lower() == "true"
 
-    def verify(self, goal: str, history: list) -> bool:
-        result = _run_llm_off_gui(self._verify_llm, goal, history)
-        return "true" in result.assistant_message.get("content", "false").lower()
-
-    def _replan_llm(self, goal: str, history: list):
-        from ..ai_client import chat_completion
-
-        system_prompt = (
-            "Previous plan failed. Generate a corrected plan. Return JSON list of steps."
-        )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps({"goal": goal, "history": history})},
-        ]
-        return chat_completion(self.url, self.api_key, self.model, messages)
-
-    def replan(self, goal: str, history: list) -> list:
-        result = _run_llm_off_gui(self._replan_llm, goal, history)
-        try:
-            return json.loads(result.assistant_message.get("content", "[]"))
-        except Exception:
-            return []
-
-    def run(self, goal: str, context: str) -> dict:
+    def run(self, goal, context):
+        from .registry import normalize_result
         from .run_context import is_cancel_requested, pump_gui_events
 
         history = []
-        plan = self.plan(goal, context)
-        if not plan:
-            return {"ok": False, "error": "Planning failed"}
-
-        for attempt in range(MAX_RETRIES):
-            for step in plan[:MAX_STEPS]:
-                if is_cancel_requested():
-                    return {"ok": False, "error": "Cancelled by user.", "history": history}
+        try:
+            steps = self.plan(goal, context)
+            self.validate(steps)
+            for position, step in enumerate(steps):
                 pump_gui_events()
-                result = self.execute_step(step)
+                if is_cancel_requested():
+                    raise ValueError("Cancelled by user.")
+                result = _check_output(step["tool"], normalize_result(self.execute_step(step)))
                 history.append({"step": step, "result": result})
-                if not result.get("ok", False):
-                    break
-            if is_cancel_requested():
-                return {"ok": False, "error": "Cancelled by user.", "history": history}
-            if self.verify(goal, history):
-                return {"ok": True, "steps": history}
-            plan = self.replan(goal, history)
-
-        return {"ok": False, "error": "Could not complete workflow", "history": history}
+                if result.get("no_detections") and position + 1 < len(steps):
+                    raise ValueError("No detections. No layer was created for the remaining steps.")
+                if not result["ok"]:
+                    raise ValueError(f"{step['tool']} failed: {result['error']}")
+            if is_cancel_requested() or not self.verify(goal, history) or is_cancel_requested():
+                raise ValueError("Workflow completion was not confirmed")
+            return {"ok": True, "steps": history}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "history": history,
+                "completed_steps": sum(item["result"]["ok"] for item in history),
+            }

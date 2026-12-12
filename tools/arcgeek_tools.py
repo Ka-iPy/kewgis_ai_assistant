@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from .helpers import refresh_canvas
+from .processing_outputs import processing_result, resolve_inputs
 from .registry import registry
 
 
@@ -77,6 +76,7 @@ def _algorithm_descriptions() -> str:
     },
 )
 def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
+    from qgis.core import Qgis, QgsProcessingParameterDefinition
     from ..arcgeek_provider import ARCGEEK_ALGORITHMS
 
     alg_key = str(args.get("algorithm", "")).strip()
@@ -97,17 +97,14 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
         from .run_context import run_processing
 
         try:
-            result = run_processing(alg_instance, params)
-            refresh_canvas(iface)
-            # Serialize result for the model (values may be layers/paths)
-            safe_result = {}
-            for k, v in result.items():
-                safe_result[k] = str(v)[:500]
-            return {"ok": True, "algorithm": alg_key, "result": safe_result}
+            result = run_processing(alg_instance, resolve_inputs(alg_instance, params))
+            return dict(processing_result(iface, result), algorithm=alg_key)
         except Exception as e:
             return {"ok": False, "algorithm": alg_key, "error": str(e)}
     else:
         # Return parameter definitions instead of opening a dialog
+        flags = getattr(Qgis, "ProcessingParameterFlag", None)
+        optional = flags.Optional if flags else QgsProcessingParameterDefinition.FlagOptional
         param_info = []
         try:
             for param in alg_instance.parameterDefinitions():
@@ -117,7 +114,7 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
                         "type": param.type(),
                         "description": param.description() or "",
                         "default": str(param.defaultValue()) if param.defaultValue() is not None else None,
-                        "optional": param.flags() & 2,  # QgsProcessingParameterDefinition.FlagOptional
+                        "optional": bool(param.flags() & optional),
                     }
                 )
             return {
@@ -128,6 +125,8 @@ def _tool_run_arcgeek(iface, args: dict[str, Any]) -> dict[str, Any]:
             }
         except Exception as e:
             return {"ok": False, "algorithm": alg_key, "error": f"Could not fetch parameters: {str(e)}"}
+
+
 @registry.register(
     name="qgis_open_arcgeek_dialog",
     description=(

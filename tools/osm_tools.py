@@ -7,6 +7,8 @@ as QGIS memory layers via natural language.
 
 from __future__ import annotations
 
+from .background import background_io
+
 import json
 import urllib.parse
 import urllib.request
@@ -26,6 +28,7 @@ _TIMEOUT = 30  # seconds
 # Internal helpers
 # =====================================================================
 
+@background_io
 def _nominatim_get(path: str, params: dict[str, str]) -> Any:
     """Perform a GET request against the Nominatim API and return parsed JSON."""
     qs = urllib.parse.urlencode(params)
@@ -35,6 +38,7 @@ def _nominatim_get(path: str, params: dict[str, str]) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+@background_io
 def _overpass_post(query: str) -> dict:
     """Send an Overpass QL query and return the parsed JSON response."""
     data = urllib.parse.urlencode({"data": query}).encode("utf-8")
@@ -189,13 +193,11 @@ def _build_layer_from_overpass(elements: list[dict], layer_name: str, iface) -> 
     from qgis.core import (
         QgsCoordinateReferenceSystem,
         QgsFeature,
-        QgsField,
         QgsGeometry,
         QgsPointXY,
         QgsProject,
         QgsVectorLayer,
     )
-    from qgis.PyQt.QtCore import QVariant
 
     if not elements:
         return {"ok": True, "features": 0, "message": "Query returned 0 elements."}

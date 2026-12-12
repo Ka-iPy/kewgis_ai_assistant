@@ -27,7 +27,8 @@ from .helpers import (
     require_layer,
     require_vector_layer,
     revert_add_features,
-    revert_renderer,
+    apply_renderer,
+    feature_signature,
 )
 from .registry import registry
 from .state import tracker
@@ -110,6 +111,7 @@ def _tool_create_memory_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "layer_name": layer.name(),
+        "layer_id": layer.id(),
         "crs_authid": crs,
         "geometry_type": gtype,
         "fields": [f.name() for f in layer.fields()],
@@ -148,7 +150,6 @@ def _tool_add_wkt_features(iface, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("features must be a non-empty array")
 
     feats: list[QgsFeature] = []
-    undo_data: list[dict[str, Any]] = []
     for spec in features_spec:
         wkt = str(spec["wkt"]).strip()
         geom = QgsGeometry.fromWkt(wkt)
@@ -173,31 +174,44 @@ def _tool_add_wkt_features(iface, args: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Unknown field {key!r} on layer {layer.name()!r}")
             feat.setAttribute(idx, val)
         feats.append(feat)
-        undo_data.append({"wkt": wkt, "attributes": dict(attrs)})
 
-    if not layer.isEditable() and not layer.startEditing():
-        raise ValueError("Could not start editing on layer")
+    from uuid import uuid4
+    from ..vector_edits import edit_layer
+    from .run_context import is_cancel_requested
 
-    for feat in feats:
-        if not layer.addFeature(feat):
-            layer.rollBack()
-            raise ValueError(
-                "addFeature rejected (geometry/type mismatch or read-only?)"
-            )
+    pending = layer.isEditable()
+    committed_ids = []
+    command = f"Gaia: add {len(feats)} features ({uuid4().hex[:8]})"
 
-    if not layer.commitChanges():
-        err = layer.commitError() or "commitChanges failed"
-        layer.rollBack()
-        raise ValueError(err)
+    def remember_ids(layer_id, added):
+        if layer_id == layer.id():
+            committed_ids.extend(f.id() for f in added)
 
+    if not pending:
+        layer.committedFeaturesAdded.connect(remember_ids)
+    try:
+        with edit_layer(layer, command, is_cancel_requested):
+            for feat in feats:
+                if not layer.addFeature(feat):
+                    raise ValueError("Layer rejected a feature")
+    finally:
+        if not pending:
+            layer.committedFeaturesAdded.disconnect(remember_ids)
+
+    ids = [f.id() for f in feats] if pending else committed_ids
     layer.updateExtents()
     layer.triggerRepaint()
     refresh_canvas(iface)
-
-    added_ids = [f.id() for f in feats]
-    tracker.push(revert_add_features, layer.name(), undo_data)
-
-    return {"ok": True, "added": len(feats), "feature_ids": added_ids}
+    result = {"ok": True, "added": len(feats), "feature_ids": ids,
+              "layer_id": layer.id(), "pending": pending}
+    if len(set(ids)) != len(feats) or not all(layer.getFeature(i).isValid() for i in ids):
+        tracker.clear()
+        result["warning"] = "Provider did not return verifiable IDs. Gaia undo unavailable."
+        return result
+    signatures = {fid: feature_signature(layer.getFeature(fid)) for fid in ids}
+    tracker.push(f"addition of {len(feats)} features to {layer.name()}",
+                 revert_add_features, layer.id(), signatures, command if pending else None)
+    return result
 
 
 # ── qgis_update_feature_attributes ───────────────────────────────────
@@ -224,24 +238,16 @@ def _tool_update_feature_attributes(iface, args: dict[str, Any]) -> dict[str, An
     if not attrs:
         raise ValueError("attributes must be a non-empty object")
 
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    for key, val in attrs.items():
-        idx = layer.fields().indexFromName(str(key))
-        if idx < 0:
-            layer.rollBack()
-            raise ValueError(f"Unknown field {key!r}")
-        if not layer.changeAttributeValue(fid, idx, val):
-            layer.rollBack()
-            raise ValueError(
-                f"changeAttributeValue failed for FID {fid}, field {key!r}"
-            )
-
-    if not layer.commitChanges():
-        err = layer.commitError() or "commit failed"
-        layer.rollBack()
-        raise ValueError(err)
+    from ..vector_edits import edit_layer, write_value
+    from .run_context import is_cancel_requested
+    if not layer.getFeature(fid).isValid():
+        raise ValueError(f"Unknown feature {fid}")
+    with edit_layer(layer, "Gaia: update attributes", is_cancel_requested):
+        for key, val in attrs.items():
+            idx = layer.fields().indexFromName(str(key))
+            if idx < 0:
+                raise ValueError(f"Unknown field {key!r}")
+            write_value(layer, fid, idx, val)
 
     layer.triggerRepaint()
     refresh_canvas(iface)
@@ -279,17 +285,15 @@ def _tool_set_layer_color(iface, args: dict[str, Any]) -> dict[str, Any]:
     if not color.isValid():
         raise ValueError(f"Invalid color name or hex code: {args['color']!r}")
 
-    prev_renderer = layer.renderer().clone()
 
     new_symbol = QgsSymbol.defaultSymbol(layer.geometryType())
     if new_symbol is None:
         raise ValueError("Could not generate a default symbol for this layer.")
 
     new_symbol.setColor(color)
-    layer.setRenderer(QgsSingleSymbolRenderer(new_symbol))
+    apply_renderer(layer, QgsSingleSymbolRenderer(new_symbol))
     layer.triggerRepaint()
 
-    tracker.push(revert_renderer, layer.name(), prev_renderer)
     refresh_canvas(iface)
 
     return {"ok": True, "layer_name": layer.name(), "color": color.name()}
@@ -300,7 +304,7 @@ def _tool_set_layer_color(iface, args: dict[str, Any]) -> dict[str, Any]:
 
 @registry.register(
     name="qgis_set_active_layer",
-    description="Set the active layer by its legend name (first match wins).",
+    description="Set the active layer by its exact ID or unambiguous legend name.",
     parameters={
         "type": "object",
         "properties": {"layer_name": {"type": "string"}},
@@ -373,6 +377,7 @@ def _tool_list_layers(iface, _args: dict[str, Any]) -> dict[str, Any]:
 
         entry: dict[str, Any] = {
             "name": layer.name(),
+            "layer_id": layer.id(),
             "is_active": layer == active,
             "is_visible": visible,
             "crs": layer.crs().authid() or "?",
@@ -393,7 +398,7 @@ def _tool_list_layers(iface, _args: dict[str, Any]) -> dict[str, Any]:
 
         layers_out.append(entry)
 
-    return {"ok": True, "layers": layers_out, "count": len(layers_out)}
+    return {"ok": True, "layers": layers_out, "count": len(layers_out), "undo_available": tracker.latest}
 
 
 # ── qgis_get_layer_info ──────────────────────────────────────────────
@@ -662,7 +667,13 @@ def _tool_delete_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     layer = require_layer(args["layer_name"])
     layer_name = layer.name()
 
-    QgsProject.instance().removeMapLayer(layer.id())
+    if isinstance(layer, QgsVectorLayer) and layer.isEditable():
+        raise ValueError("Finish editing before removing this layer")
+    project = QgsProject.instance()
+    key = layer.id()
+    project.removeMapLayer(key)
+    if project.mapLayer(key) is not None:
+        raise ValueError("Could not remove the layer")
     refresh_canvas(iface)
 
     return {"ok": True, "layer_name": layer_name}

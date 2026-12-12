@@ -3,16 +3,10 @@ from qgis.core import (QgsProcessingAlgorithm, QgsProcessingParameterFeatureSour
                        QgsProcessingParameterField, QgsProcessingParameterRasterDestination,
                        QgsProcessingParameterNumber, QgsProcessingParameterEnum,
                        QgsProcessingParameterExtent, QgsProcessingParameterBoolean,
-                       QgsProcessingOutputRasterLayer, QgsVectorLayer, QgsRasterLayer,
-                       QgsFeature, QgsField, QgsProcessingException, QgsMessageLog,
-                       QgsRectangle, QgsPointXY, Qgis, QgsCoordinateReferenceSystem,
-                       QgsProcessing)
+                       QgsProcessingException, QgsProcessing)
 import os
 import warnings
-from tempfile import gettempdir
 import math
-import processing
-import tempfile
 
 # ===== LAZY LOADING SYSTEM =====
 # Libraries will be imported only when the tool is executed
@@ -284,46 +278,41 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
         # All checks passed
         return super().checkParameterValues(parameters, context)
 
-    def write_ascii_grid(self, filename, data, xmin, ymax, cell_size, nodata_value=-9999, crs=None):
-        """
-        Writes an ASCII Grid (.asc) file with proper georeferencing
-        
-        Parameters:
-        - filename: Output file name
-        - data: 2D array with data
-        - xmin: Minimum X coordinate (left edge)
-        - ymax: Maximum Y coordinate (top edge)
-        - cell_size: Cell size
-        - nodata_value: Value for no data
-        - crs: Coordinate reference system
-        """
-        import numpy as np  # Lazy import
-        
-        # Get dimensions
-        nrows, ncols = data.shape
-        
-        with open(filename, 'w') as f:
-            # Write header with proper georeferencing information
-            f.write(f"ncols {ncols}\n")
-            f.write(f"nrows {nrows}\n")
-            f.write(f"xllcorner {xmin}\n")
-            f.write(f"yllcorner {ymax - nrows * cell_size}\n")
-            f.write(f"cellsize {cell_size}\n")
-            f.write(f"NODATA_value {nodata_value}\n")
-            
-            # Write data - ASCII Grid starts from top row, so we need to flip the data
-            flipped_data = np.flipud(data)
-            for row in range(nrows):
-                line = ' '.join([f"{flipped_data[row, col]:.6f}" if not np.isnan(flipped_data[row, col]) 
-                               and flipped_data[row, col] != nodata_value else str(nodata_value) 
-                               for col in range(ncols)])
-                f.write(line + '\n')
+    @staticmethod
+    def write_grid(path, values, left, top, size, crs):
+        """Write the sample grid at its actual pixel corners and check the saved dataset."""
+        from osgeo import gdal
+        import numpy as np
 
-        # Create a companion .prj file for CRS information
-        if crs and crs.isValid():
-            prj_filename = os.path.splitext(filename)[0] + '.prj'
-            with open(prj_filename, 'w') as prj_file:
-                prj_file.write(crs.toWkt())
+        if not crs.isValid():
+            raise QgsProcessingException("Kriging requires a valid source CRS")
+        rows, cols = values.shape
+        grid = (left, size, 0, top, 0, -size)
+        memory = gdal.GetDriverByName("MEM").Create("", cols, rows, 1, gdal.GDT_Float32)
+        memory.SetGeoTransform(grid)
+        memory.SetProjection(crs.toWkt())
+        band = memory.GetRasterBand(1)
+        band.SetNoDataValue(-9999)
+        data = np.ma.masked_invalid(values).filled(-9999)
+        if band.WriteArray(np.flipud(data)) != 0:
+            raise QgsProcessingException("GDAL could not write kriging values")
+        options = {}
+        if path.lower().endswith((".tif", ".tiff")):
+            options = {"format": "GTiff", "creationOptions": ["COMPRESS=LZW"]}
+        try:
+            out = gdal.Translate(path, memory, **options)
+            if out is None:
+                raise QgsProcessingException(f"Failed to create {path}")
+            out.FlushCache()
+            out = None
+            saved = gdal.Open(path)
+            if (saved is None or (saved.RasterYSize, saved.RasterXSize) != (rows, cols)
+                    or not saved.GetSpatialRef()
+                    or not memory.GetSpatialRef().IsSame(saved.GetSpatialRef())
+                    or not np.allclose(saved.GetGeoTransform(), grid, rtol=1e-11, atol=1e-10)):
+                raise QgsProcessingException(f"Invalid kriging raster or CRS at {path}")
+        except RuntimeError as exc:
+            raise QgsProcessingException(f"Could not write {path}: {exc}") from exc
 
     def processAlgorithm(self, parameters, context, feedback):
         """Run the algorithm."""
@@ -340,6 +329,8 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
 
         # Load parameters
         source = self.parameterAsSource(parameters, self.INPUT_LAYER, context)
+        if source is None:
+            raise QgsProcessingException("Select a point layer")
         field_name = self.parameterAsString(parameters, self.INPUT_FIELD, context)
         cell_size = self.parameterAsDouble(parameters, self.OUTPUT_CELLSIZE, context)
         extent = self.parameterAsExtent(parameters, self.OUTPUT_EXTENT, context, source.sourceCrs())
@@ -371,12 +362,11 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
             output_error = self.parameterAsOutputLayer(parameters, self.OUTPUT_ERROR, context)
             feedback.pushInfo(self.tr(f'Error estimation will be saved to: {output_error}'))
 
-        # Create temporary paths for ASCII Grid output
-        temp_dir = tempfile.mkdtemp(prefix='kriging_')
-        temp_output_asc = os.path.join(temp_dir, f'kriging_output_{os.getpid()}.asc')
-        temp_error_asc = None
-        if include_error:
-            temp_error_asc = os.path.join(temp_dir, f'kriging_variance_{os.getpid()}.asc')
+        if include_error and not output_error:
+            from qgis.core import QgsProcessingUtils
+            output_error = QgsProcessingUtils.generateTempFilename("kriging_variance.tif")
+        if output_error and os.path.abspath(output_error) == os.path.abspath(output_raster):
+            raise QgsProcessingException("Choose separate output paths for interpolation and variance")
 
         # Configure processing based on parameters
         variogram_models = ['linear', 'power', 'gaussian', 'spherical', 'exponential', 'hole-effect']
@@ -392,7 +382,7 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
         feedback.pushInfo(self.tr(f'Using CRS: {crs.authid()}'))
         
         # Use input layer extent if not specified
-        if extent.isNull():
+        if extent.isNull() or not parameters.get(self.OUTPUT_EXTENT):
             extent = source.sourceExtent()
             feedback.pushInfo(self.tr('Using input layer extent'))
             
@@ -446,21 +436,24 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
         total_features = source.featureCount()
         for current, feature in enumerate(source.getFeatures()):
             if feedback.isCanceled():
-                break
+                raise QgsProcessingException("Kriging cancelled")
                 
-            # Get point coordinates
+            if not feature.hasGeometry() or feature.geometry().isEmpty():
+                continue
+            if feature.geometry().isMultipart():
+                raise QgsProcessingException("Convert multipart points to single parts first")
             point = feature.geometry().asPoint()
             val = feature[field_name]
             
             # Skip if value is None or not valid
-            if val is None or not isinstance(val, (int, float)) or (isinstance(val, float) and math.isnan(val)):
+            if val is None or not isinstance(val, (int, float)) or not math.isfinite(val):
                 continue
                 
             x_coords.append(point.x())
             y_coords.append(point.y())
             values.append(float(val))
             
-            feedback.setProgress(int(current * 20 / total_features))  # First 20% for data loading
+            feedback.setProgress(int(current * 20 / max(total_features, 1)))  # First 20% for data loading
         
         # Check if we have enough points
         if len(values) < 3:
@@ -475,16 +468,11 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
             
             feedback.pushInfo(self.tr(f'Starting kriging with {variogram_model} variogram model...'))
             
-            # Create grid using linspace for more precise control
-            x_min = extent.xMinimum()
-            y_min = extent.yMinimum()
-            x_max = extent.xMaximum()
-            y_max = extent.yMaximum()
-            
-            # Using linspace ensures equally spaced grid points
-            grid_x = np.linspace(x_min, x_max, grid_width)
-            grid_y = np.linspace(y_min, y_max, grid_height)
-            
+            # PyKrige expects increasing Y. The raster is anchored at the upper left.
+            x_min, y_max = extent.xMinimum(), extent.yMaximum()
+            grid_x = x_min + (np.arange(grid_width) + 0.5) * cell_size
+            grid_y = y_max - (np.arange(grid_height)[::-1] + 0.5) * cell_size
+
             # Perform kriging based on type
             if is_universal:
                 feedback.pushInfo(self.tr(f'Using Universal Kriging with drift type: {drift_type}'))
@@ -577,86 +565,17 @@ class KrigingAnalysisAlgorithm(QgsProcessingAlgorithm):
                     new_above_max = np.sum(z > max_value)
                     feedback.pushInfo(f"After applying maximum - Values above max: {new_above_max}")
             
-            # Handle NaN values
-            z = np.nan_to_num(z, nan=-9999)
-            ss = np.nan_to_num(ss, nan=-9999)
-            
-            # Write intermediate ASCII Grid output
-            feedback.pushInfo(self.tr('Writing intermediate ASCII Grid...'))
-            self.write_ascii_grid(temp_output_asc, z, x_min, y_max, cell_size, nodata_value=-9999, crs=crs)
-            
-            # Convert ASCII to target format
-            feedback.pushInfo(self.tr('Converting to output raster format...'))
-            
-            # Convert ASCII to target format using GDAL Python bindings
-            try:
-                from osgeo import gdal as _gdal
-                _# gdal.UseExceptions()
-                _translate_opts = _gdal.TranslateOptions(
-                    format='GTiff',
-                    outputSRS=crs.toWkt(),
-                    noData=-9999,
-                    creationOptions=['COMPRESS=LZW'],
-                    outputType=_gdal.GDT_Float32
-                )
-                _gdal.Translate(output_raster, temp_output_asc, options=_translate_opts)
-                feedback.pushInfo(f"Main raster output saved to: {output_raster}")
-            except Exception as e:
-                feedback.reportError(f"Error converting main raster: {str(e)}")
-                # Fallback: copy ASC file preserving .prj
-                if not output_raster.lower().endswith('.asc'):
-                    output_raster = os.path.splitext(output_raster)[0] + '.asc'
-                with open(temp_output_asc, 'r') as src_file, open(output_raster, 'w') as dst_file:
-                    dst_file.write(src_file.read())
-                prj_file = os.path.splitext(temp_output_asc)[0] + '.prj'
-                if os.path.exists(prj_file):
-                    out_prj = os.path.splitext(output_raster)[0] + '.prj'
-                    with open(prj_file, 'r') as src_file, open(out_prj, 'w') as dst_file:
-                        dst_file.write(src_file.read())
-            
-            # Handle error estimation if requested
-            if include_error and temp_error_asc and output_error:
-                feedback.pushInfo(self.tr('Processing error estimation raster...'))
-                self.write_ascii_grid(temp_error_asc, ss, x_min, y_max, cell_size, nodata_value=-9999, crs=crs)
-                
-                # Convert error ASCII to target format
-                try:
-                    from osgeo import gdal as _gdal
-                    _# gdal.UseExceptions()
-                    _err_opts = _gdal.TranslateOptions(
-                        format='GTiff',
-                        outputSRS=crs.toWkt(),
-                        noData=-9999,
-                        creationOptions=['COMPRESS=LZW'],
-                        outputType=_gdal.GDT_Float32
-                    )
-                    _gdal.Translate(output_error, temp_error_asc, options=_err_opts)
-                    feedback.pushInfo(f"Error raster output saved to: {output_error}")
-                except Exception as e:
-                    feedback.reportError(f"Error converting variance raster: {str(e)}")
-                    if not output_error.lower().endswith('.asc'):
-                        output_error = os.path.splitext(output_error)[0] + '.asc'
-                    with open(temp_error_asc, 'r') as src_file, open(output_error, 'w') as dst_file:
-                        dst_file.write(src_file.read())
-            
-            feedback.setProgress(90)  # 90% progress after conversion
-        
-        # Clean up temporary files
-        try:
-            # Use a more reliable way to clean up temporary files
-            import shutil
-            # First, close any file handles
-            import gc
-            gc.collect()
-            # Now try to remove the entire temp directory
-            try:
-                shutil.rmtree(temp_dir)
-                feedback.pushInfo(f"Successfully cleaned up temporary directory: {temp_dir}")
-            except Exception as e:
-                feedback.pushInfo(f"Warning: Could not clean up temporary directory: {str(e)}")
-        except Exception as e:
-            feedback.pushInfo(f"Warning: Error during cleanup: {str(e)}")
-        
+            if feedback.isCanceled():
+                raise QgsProcessingException("Kriging cancelled")
+            self.write_grid(output_raster, z, x_min, y_max, cell_size, crs)
+            feedback.pushInfo(f"Saved interpolated values to {output_raster}")
+            feedback.setProgress(90)
+            if include_error:
+                if feedback.isCanceled():
+                    raise QgsProcessingException("Kriging cancelled")
+                self.write_grid(output_error, ss, x_min, y_max, cell_size, crs)
+                feedback.pushInfo(f"Saved variance to {output_error}")
+
         feedback.setProgress(100)
         
         # Return results

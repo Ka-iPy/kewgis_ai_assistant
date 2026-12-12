@@ -20,23 +20,23 @@ import os
 from typing import Any, Optional
 
 from qgis.core import (
-    Qgis,
     QgsApplication,
     QgsLayerTreeNode,
     QgsMapLayer,
     QgsWkbTypes,
-    QgsMessageLog,
+    QgsProject,
 )
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction, QMenu
+from qgis.PyQt.QtWidgets import QAction
 
 from .ai_dock import AiAssistantDock
 from .arcgeek_provider import ARCGEEK_ALGORITHMS, GaiaArcGeekProvider
 from .scripts.basemap_manager import BasemapManager
 from .scripts.go_to_xy import GoToXYDialog
 from .scripts.screen_capture import run_screen_capture
-from .geoai_panels import ensure_geoai_plugin_importable
+from .geoai_panels import GeoAIPanels, PANELS
+from .tools.state import tracker, script_tracker
 
 
 class GaiaAlphaPlugin:
@@ -45,6 +45,11 @@ class GaiaAlphaPlugin:
     def __init__(self, iface):
         self.iface = iface
         self.plugin_dir = os.path.dirname(__file__)
+        self.panels = GeoAIPanels(iface)
+        project = QgsProject.instance()
+        self._project_reset = getattr(project, "aboutToBeCleared", project.cleared)
+        self._project_reset.connect(self._reset_project)
+        self._tree_menu = self._legacy_action = None
 
         # AI dock
         self.dock: Optional[AiAssistantDock] = None
@@ -85,6 +90,8 @@ class GaiaAlphaPlugin:
         self.iface.addPluginToMenu(self.tr("&GAIA"), self.dock_action)
 
         self.dock = AiAssistantDock(self.iface, self.iface.mainWindow())
+        self.dock.setup_geoai = self.panels.show_setup
+        self.dock.geoai_panels = self.panels
         self.dock.setAllowedAreas(
             Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
         )
@@ -100,21 +107,17 @@ class GaiaAlphaPlugin:
         self._build_arcgeek_menu()
 
         # ---- Context menus ----
-        version = Qgis.QGIS_VERSION_INT
-        try:
-            self.iface.layerTreeView().contextMenuAboutToShow.disconnect(
-                self._add_layer_menu_items
-            )
-        except Exception:
-            pass
-
-        if version >= 30000:
-            self.iface.layerTreeView().contextMenuAboutToShow.connect(
-                self._add_layer_menu_items
-            )
+        tree = self.iface.layerTreeView()
+        self._tree_menu = getattr(tree, "contextMenuAboutToShow", None)
+        self._legacy_action = None
+        if self._tree_menu is not None:
+            self._tree_menu.connect(self._add_layer_menu_items)
         else:
-            self.iface.layerTreeView().layerTreeContextMenuAboutToShow.connect(
-                self._add_layer_menu_items
+            # QGIS 3.22 exposes the layer context menu through QgisInterface only.
+            self._legacy_action = QAction(self.tr("Calculate geometry"), self.iface.mainWindow())
+            self._legacy_action.triggered.connect(self._run_layer_calculator)
+            self.iface.addCustomActionForLayerType(
+                self._legacy_action, self.tr("GAIA"), QgsMapLayer.VectorLayer, True
             )
         self.iface.mapCanvas().contextMenuAboutToShow.connect(self._add_map_menu_items)
 
@@ -133,12 +136,20 @@ class GaiaAlphaPlugin:
             action.triggered.connect(callback)
             self.iface.addPluginToMenu(menu_label, action)
             self.arcgeek_actions.append(action)
+            return action
 
         def _sep():
             sep = QAction(self.iface.mainWindow())
             sep.setSeparator(True)
             self.iface.addPluginToMenu(menu_label, sep)
             self.arcgeek_actions.append(sep)
+
+        _add("GeoAI Setup", self.panels.show_setup, "")
+        for key, label in PANELS.items():
+            action = _add(label, getattr(self.panels, f"toggle_{key}_dock"), "")
+            action.setCheckable(True)
+            setattr(self.panels, f"{key}_action", action)
+        _sep()
 
         # --- Geometric & Coordinate Tools ---
         _add("Calculate Point Coordinates", self._run("coordinate"), "calculate_xy.png")
@@ -307,135 +318,22 @@ class GaiaAlphaPlugin:
     # ------------------------------------------------------------------
 
 
-    def _toggle_geoai_dock(self, dock_key: str):
-        """Open or focus a GeoAI dock widget, loading dependencies if needed."""
-        # 1. Check dependencies
-        if not ensure_dependencies(self.iface, dock_key):
-            # Dependency installer was triggered instead of opening the dock
-            return
-
-        try:
-            # 2. Get or create the dock
-            if dock_key not in self._geoai_docks:
-                ensure_geoai_plugin_importable()
-                # Instantiate the specific dock widget based on the key
-                if dock_key == "moondream":
-                    from geoai.dialogs.moondream import MoondreamDockWidget
-                    self._geoai_docks[dock_key] = MoondreamDockWidget(self.iface, self.iface.mainWindow())
-                elif dock_key == "segmentation":
-                    from geoai.dialogs.segmentation import SegmentationDockWidget
-                    self._geoai_docks[dock_key] = SegmentationDockWidget(self.iface, self.iface.mainWindow())
-                elif dock_key == "instance_segmentation":
-                    from geoai.dialogs.instance_segmentation import InstanceSegmentationDockWidget
-                    self._geoai_docks[dock_key] = InstanceSegmentationDockWidget(self.iface, self.iface.mainWindow())
-                elif dock_key == "samgeo":
-                    from geoai.dialogs.samgeo import SamgeoDockWidget
-                    self._geoai_docks[dock_key] = SamgeoDockWidget(self.iface, self.iface.mainWindow())
-                elif dock_key == "deepforest":
-                    from geoai.dialogs.deepforest_panel import DeepForestDockWidget
-                    self._geoai_docks[dock_key] = DeepForestDockWidget(self.iface, self.iface.mainWindow())
-                elif dock_key == "water_segmentation":
-                    from geoai.dialogs.water_segmentation import WaterSegmentationDockWidget
-                    self._geoai_docks[dock_key] = WaterSegmentationDockWidget(self.iface, self.iface.mainWindow())
-                else:
-                    return
-
-                self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._geoai_docks[dock_key])
-                self._geoai_docks[dock_key].hide()
-
-            dock = self._geoai_docks[dock_key]
-
-            # 3. Toggle visibility
-            if dock.isVisible():
-                dock.hide()
-            else:
-                dock.show()
-                dock.raise_()
-        except Exception as e:
-            from qgis.core import QgsMessageLog, Qgis
-            QgsMessageLog.logMessage(f"Failed to toggle {dock_key} panel: {str(e)}", "GAIA", Qgis.MessageLevel.Critical)
-            if self.iface:
-                self.iface.messageBar().pushMessage("Error", f"Failed to open {dock_key} panel: {str(e)}", level=Qgis.MessageLevel.Critical, duration=5)
-
-    def _clear_geoai_gpu_memory(self):
-        """Clear GPU memory gracefully by freeing unused cache and objects."""
-        from qgis.PyQt.QtWidgets import QMessageBox
-
-        cleared_items = []
-        import gc
-
-        ensure_geoai_plugin_importable()
-        try:
-            import torch
-        except ImportError:
-            torch = None
-        
-        # We only really need to clean up SAM and DeepForest models which might be lingering in dock attributes
-        sam_dock = self._geoai_docks.get("samgeo")
-        df_dock = self._geoai_docks.get("deepforest")
-
-        if sam_dock and hasattr(sam_dock, "sam"):
-            sam_dock.sam = None
-            cleared_items.append("Segment Anything model")
-        if df_dock and hasattr(df_dock, "deepforest"):
-            df_dock.deepforest = None
-            cleared_items.append("Tree Segmentation model")
-
-        # Force garbage collection
-        for _ in range(5):
-            gc.collect()
-
-        memory_info = ""
-        if torch is not None and torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                if hasattr(torch.cuda, "ipc_collect"):
-                    torch.cuda.ipc_collect()
-                gc.collect()
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
-                cleared_items.append("CUDA cache")
-
-                allocated = torch.cuda.memory_allocated() / 1024**2
-                reserved = torch.cuda.memory_reserved() / 1024**2
-                memory_info = f"\n\nGPU Memory:\n  Allocated: {allocated:.1f} MB\n  Reserved: {reserved:.1f} MB"
-            except Exception as e:
-                memory_info = f"\n\nError clearing CUDA: {str(e)}"
-        elif torch is not None and hasattr(torch, "backends") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            try:
-                if hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
-                    torch.mps.synchronize()
-                if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
-                    torch.mps.empty_cache()
-                gc.collect()
-                if hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
-                    torch.mps.synchronize()
-                cleared_items.append("MPS cache")
-                memory_info = "\n\nApple Metal (MPS) cache cleared."
-            except Exception as e:
-                memory_info = f"\n\nError clearing MPS cache: {str(e)}"
-        elif torch is None:
-            memory_info = "\n\nPyTorch not loaded. Cache is already clear."
-        else:
-            memory_info = "\n\nNo CUDA or MPS accelerator available."
-
-        if cleared_items:
-            message = f"Cleared: {', '.join(cleared_items)}{memory_info}"
-        else:
-            message = f"No active models found to clear.{memory_info}"
-
-        self.iface.statusBarIface().showMessage("Accelerator memory cleared", 3000)
-        QMessageBox.information(
-            self.iface.mainWindow(),
-            "Clear GPU Memory",
-            message,
-        )
-
-    # ------------------------------------------------------------------
+    def _reset_project(self):
+        tracker.clear()
+        script_tracker.clear()
+        if self.dock is not None:
+            self.dock._clear_chat()
 
     # Context menus
     # ------------------------------------------------------------------
+
+    def _run_layer_calculator(self):
+        layer = self.iface.activeLayer()
+        if layer is not None and layer.type() == QgsMapLayer.VectorLayer:
+            key = {QgsWkbTypes.PointGeometry: "coordinate", QgsWkbTypes.LineGeometry: "line",
+                   QgsWkbTypes.PolygonGeometry: "polygon"}.get(layer.geometryType())
+            if key:
+                self._run(key)()
 
     def _add_layer_menu_items(self, menu):
         # Clean up previous actions
@@ -509,14 +407,14 @@ class GaiaAlphaPlugin:
         from datetime import datetime
         
         # Keep only the last 500 messages to avoid memory issues
-        if len(self.log_history) > 500:
+        if len(self.log_history) >= 500:
             self.log_history.pop(0)
             
         self.log_history.append({
             "timestamp": datetime.now().isoformat(),
             "message": message,
             "tag": tag,
-            "level": level
+            "level": getattr(level, "value", level)
         })
 
     def get_log_history(self) -> list[dict[str, Any]]:
@@ -527,12 +425,18 @@ class GaiaAlphaPlugin:
     # ------------------------------------------------------------------
 
     def unload(self):
+        self._project_reset.disconnect(self._reset_project)
+        QgsApplication.messageLog().messageReceived.disconnect(self._on_message_received)
+        tracker.clear()
+        script_tracker.clear()
         # AI dock
         if self.dock is not None:
+            self.dock.shutdown()
             self.dock.visibilityChanged.disconnect(self._dock_visibility_changed)
             self.iface.removeDockWidget(self.dock)
             self.dock.deleteLater()
             self.dock = None
+        self.panels.unload()
 
         if self.dock_action is not None:
             self.iface.removePluginMenu(self.tr("&GAIA"), self.dock_action)
@@ -543,6 +447,7 @@ class GaiaAlphaPlugin:
         menu_label = self.tr("&GAIA")
         for action in self.arcgeek_actions:
             self.iface.removePluginMenu(menu_label, action)
+            action.deleteLater()
         self.arcgeek_actions.clear()
 
         # Processing provider
@@ -563,12 +468,15 @@ class GaiaAlphaPlugin:
             self.go_to_xy_dialog = None
 
         # Context menus
-        try:
-            self.iface.layerTreeView().contextMenuAboutToShow.disconnect(
-                self._add_layer_menu_items
-            )
-        except Exception:
-            pass
+        if self._legacy_action is not None:
+            self.iface.removeCustomActionForLayerType(self._legacy_action)
+            self._legacy_action.deleteLater()
+            self._legacy_action = None
+        if self._tree_menu is not None:
+            try:
+                self._tree_menu.disconnect(self._add_layer_menu_items)
+            except (TypeError, RuntimeError):
+                pass
         try:
             self.iface.mapCanvas().contextMenuAboutToShow.disconnect(
                 self._add_map_menu_items

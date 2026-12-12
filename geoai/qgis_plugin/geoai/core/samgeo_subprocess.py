@@ -11,7 +11,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -125,6 +124,8 @@ class SamGeoSubprocessClient:
                 env=env,
                 **popen_kwargs,
             )
+            if getattr(self, "on_started", None):
+                self.on_started(self.process)
 
             try:
                 result = self._request_locked(
@@ -367,12 +368,12 @@ class SamGeoSubprocessClient:
                 )
             thread.join(0.05)
             try:
-                from qgis.PyQt.QtCore import QEventLoop
+                from qgis.PyQt.QtCore import QEventLoop, QThread
                 from qgis.PyQt.QtWidgets import QApplication
 
                 app = QApplication.instance()
-                if app is not None:
-                    app.processEvents(QEventLoop.AllEvents, 50)
+                if app is not None and QThread.currentThread() == app.thread():
+                    app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
             except Exception:
                 pass
         if error[0] is not None:

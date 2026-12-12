@@ -8,19 +8,19 @@ from __future__ import annotations
 
 from typing import Any
 
-import processing  # type: ignore
 from qgis.core import (
     QgsExpression,
-    QgsExpressionContext,
-    QgsExpressionContextUtils,
     QgsField,
     QgsProject,
-    QgsVectorLayer,
 )
 from qgis.PyQt.QtCore import QVariant
 
 from .helpers import refresh_canvas, require_vector_layer
 from .registry import registry
+from .processing_outputs import publish_vector
+from .spatial import predicate_code, MEASUREMENT_CRS, distance_field, measurement_crs, density, index_layer, write_metric
+from .run_context import is_cancel_requested, run_processing
+from ..vector_edits import calculate_field
 
 
 # =====================================================================
@@ -73,38 +73,10 @@ def _tool_weighted_sum(iface, args: dict[str, Any]) -> dict[str, Any]:
         )
 
     # Build expression: "field1" * w1 + "field2" * w2 + ...
-    parts = [f'"{f}" * {w}' for f, w in zip(fields, weights)]
+    parts = [f"{QgsExpression.quotedColumnRef(f)} * {w}" for f, w in zip(fields, weights)]
     expression_str = " + ".join(parts)
 
-    expr = QgsExpression(expression_str)
-    if expr.hasParserError():
-        raise ValueError(f"Invalid expression: {expr.parserErrorString()}")
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-    if idx < 0:
-        layer.rollBack()
-        raise ValueError(f"Field '{output_field}' could not be created")
-
-    ctx = QgsExpressionContext()
-    ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
-
-    for feat in layer.getFeatures():
-        ctx.setFeature(feat)
-        value = expr.evaluate(ctx)
-        if expr.hasEvalError():
-            value = None
-        layer.changeAttributeValue(feat.id(), idx, value)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
+    calculate_field(layer, QgsField(output_field, QVariant.Double), expression_str, is_cancel_requested)
     refresh_canvas(iface)
 
     return {
@@ -194,35 +166,7 @@ def _tool_linear_rescale(iface, args: dict[str, Any]) -> dict[str, Any]:
         f'{new_min} + ("{input_field}" - {start}) * {scale_factor}))'
     )
 
-    expr = QgsExpression(expr_str)
-    if expr.hasParserError():
-        raise ValueError(f"Invalid expression: {expr.parserErrorString()}")
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-    if idx < 0:
-        layer.rollBack()
-        raise ValueError(f"Field '{output_field}' could not be created")
-
-    ctx = QgsExpressionContext()
-    ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
-
-    for feat in layer.getFeatures():
-        ctx.setFeature(feat)
-        value = expr.evaluate(ctx)
-        if expr.hasEvalError():
-            value = None
-        layer.changeAttributeValue(feat.id(), idx, value)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
+    calculate_field(layer, QgsField(output_field, QVariant.Double), expr_str, is_cancel_requested)
     refresh_canvas(iface)
 
     return {
@@ -277,59 +221,23 @@ def _tool_reclassify_field(iface, args: dict[str, Any]) -> dict[str, Any]:
     rules = list(args["rules"])
     nodata = args.get("nodata_value", 0)
 
-    # Build CASE WHEN expression
+    field = QgsExpression.quotedColumnRef(input_field)
     clauses = []
     for rule in rules:
         if "min" in rule and "max" in rule:
-            clauses.append(
-                f'WHEN "{input_field}" >= {rule["min"]} AND '
-                f'"{input_field}" < {rule["max"]} THEN {rule["value"]}'
-            )
+            test = f"{field} >= {float(rule['min'])} AND {field} < {float(rule['max'])}"
         elif "old" in rule:
-            old_val = rule["old"]
-            if isinstance(old_val, str):
-                clauses.append(
-                    f"WHEN \"{input_field}\" = '{old_val}' THEN {rule['value']}"
-                )
-            else:
-                clauses.append(
-                    f'WHEN "{input_field}" = {old_val} THEN {rule["value"]}'
-                )
+            test = f"{field} = {QgsExpression.quotedValue(rule['old'])}"
+        else:
+            raise ValueError("Each rule needs either min/max or old")
+        clauses.append(f"WHEN {test} THEN {float(rule['value'])}")
 
     if not clauses:
         raise ValueError("No valid reclassification rules provided.")
 
     expr_str = "CASE " + " ".join(clauses) + f" ELSE {nodata} END"
 
-    expr = QgsExpression(expr_str)
-    if expr.hasParserError():
-        raise ValueError(f"Invalid expression: {expr.parserErrorString()}")
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-    if idx < 0:
-        layer.rollBack()
-        raise ValueError(f"Field '{output_field}' could not be created")
-
-    ctx = QgsExpressionContext()
-    ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
-
-    for feat in layer.getFeatures():
-        ctx.setFeature(feat)
-        value = expr.evaluate(ctx)
-        if expr.hasEvalError():
-            value = nodata
-        layer.changeAttributeValue(feat.id(), idx, value)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
+    calculate_field(layer, QgsField(output_field, QVariant.Double), expr_str, is_cancel_requested)
     refresh_canvas(iface)
 
     return {
@@ -355,6 +263,7 @@ def _tool_reclassify_field(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {"type": "string", "description": "Input vector layer."},
             "point_layer": {"type": "string", "description": "Point layer to measure distance to."},
             "output_field": {
@@ -366,41 +275,8 @@ def _tool_reclassify_field(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_point_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsSpatialIndex
-
-    layer = require_vector_layer(args["layer_name"])
-    point_layer = require_vector_layer(args["point_layer"])
-    output_field = str(args.get("output_field", "pt_dist"))
-
-    index = QgsSpatialIndex(point_layer.getFeatures())
-    pt_feats = {f.id(): f for f in point_layer.getFeatures()}
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-
-    for feat in layer.getFeatures():
-        geom = feat.geometry()
-        centroid = geom.centroid() if geom.type() != 0 else geom
-        pt = centroid.asPoint()
-        nearest_ids = index.nearestNeighbor(pt, 1)
-        if nearest_ids:
-            nf = pt_feats.get(nearest_ids[0])
-            if nf and nf.isValid():
-                dist = geom.distance(nf.geometry())
-                layer.changeAttributeValue(feat.id(), idx, dist)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": layer.name(), "output_field": output_field}
+    return distance_field(iface, args, args["layer_name"], args["point_layer"],
+                          args.get("output_field", "pt_dist"))
 
 
 # =====================================================================
@@ -418,6 +294,7 @@ def _tool_point_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {"type": "string", "description": "Input vector layer."},
             "line_layer": {"type": "string", "description": "Line layer to measure distance to."},
             "output_field": {
@@ -429,46 +306,8 @@ def _tool_point_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_line_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsSpatialIndex
-
-    layer = require_vector_layer(args["layer_name"])
-    line_layer = require_vector_layer(args["line_layer"])
-    output_field = str(args.get("output_field", "ln_dist"))
-
-    index = QgsSpatialIndex(line_layer.getFeatures())
-    ln_feats = {f.id(): f for f in line_layer.getFeatures()}
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-
-    for feat in layer.getFeatures():
-        geom = feat.geometry()
-        centroid = geom.centroid() if geom.type() != 0 else geom
-        pt = centroid.asPoint()
-        # Check more neighbours for lines — geometry is elongated
-        nearest_ids = index.nearestNeighbor(pt, 5)
-        min_dist = float("inf")
-        for nid in nearest_ids:
-            nf = ln_feats.get(nid)
-            if nf and nf.isValid():
-                d = geom.distance(nf.geometry())
-                if d < min_dist:
-                    min_dist = d
-        if min_dist < float("inf"):
-            layer.changeAttributeValue(feat.id(), idx, min_dist)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": layer.name(), "output_field": output_field}
+    return distance_field(iface, args, args["layer_name"], args["line_layer"],
+                          args.get("output_field", "ln_dist"))
 
 
 # =====================================================================
@@ -486,6 +325,7 @@ def _tool_line_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {"type": "string", "description": "Input polygon layer."},
             "point_layer": {"type": "string", "description": "Point layer to calculate density of."},
             "output_field": {
@@ -494,73 +334,14 @@ def _tool_line_distance(iface, args: dict[str, Any]) -> dict[str, Any]:
             },
             "search_radius": {
                 "type": "number",
-                "description": "Buffer radius around polygons (0 = polygon area only). In layer CRS units.",
+                "description": "Buffer radius around polygons (0 = polygon area only). In metres. Density uses the buffered area in m².",
             },
         },
         "required": ["layer_name", "point_layer"],
     },
 )
 def _tool_point_density(iface, args: dict[str, Any]) -> dict[str, Any]:
-    layer = require_vector_layer(args["layer_name"])
-    point_layer = require_vector_layer(args["point_layer"])
-    output_field = str(args.get("output_field", "pt_den"))
-    search_radius = float(args.get("search_radius", 0))
-
-    # If search_radius > 0, buffer the input layer first
-    if search_radius > 0:
-        buf_result = processing.run(
-            "native:buffer",
-            {
-                "INPUT": layer,
-                "DISTANCE": search_radius,
-                "SEGMENTS": 8,
-                "DISSOLVE": False,
-                "OUTPUT": "memory:buffered_zones",
-            },
-        )
-        zone_layer = buf_result["OUTPUT"]
-    else:
-        zone_layer = layer
-
-    # Count points in each polygon
-    result = processing.run(
-        "native:countpointsinpolygon",
-        {
-            "POLYGONS": zone_layer,
-            "POINTS": point_layer,
-            "FIELD": "_pt_count_",
-            "OUTPUT": "memory:counted",
-        },
-    )
-    counted = result["OUTPUT"]
-
-    # Now compute density = count / area and write to original layer
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-
-    count_idx = counted.fields().indexFromName("_pt_count_")
-    count_map = {}
-    for feat in counted.getFeatures():
-        count_map[feat.id()] = feat.attribute(count_idx) or 0
-
-    for feat in layer.getFeatures():
-        count = count_map.get(feat.id(), 0)
-        area = feat.geometry().area()
-        density = count / area if area > 0 else 0
-        layer.changeAttributeValue(feat.id(), idx, density)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": layer.name(), "output_field": output_field}
+    return density(iface, args, lines=False)
 
 
 # =====================================================================
@@ -578,6 +359,7 @@ def _tool_point_density(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {"type": "string", "description": "Input polygon layer."},
             "line_layer": {"type": "string", "description": "Line layer."},
             "output_field": {
@@ -586,72 +368,14 @@ def _tool_point_density(iface, args: dict[str, Any]) -> dict[str, Any]:
             },
             "search_radius": {
                 "type": "number",
-                "description": "Buffer around polygons (0 = polygon only). CRS units.",
+                "description": "Buffer around polygons (0 = polygon only). Metres. Density uses the buffered area in m².",
             },
         },
         "required": ["layer_name", "line_layer"],
     },
 )
 def _tool_line_density(iface, args: dict[str, Any]) -> dict[str, Any]:
-    layer = require_vector_layer(args["layer_name"])
-    line_layer = require_vector_layer(args["line_layer"])
-    output_field = str(args.get("output_field", "ln_den"))
-    search_radius = float(args.get("search_radius", 0))
-
-    if search_radius > 0:
-        buf_result = processing.run(
-            "native:buffer",
-            {
-                "INPUT": layer,
-                "DISTANCE": search_radius,
-                "SEGMENTS": 8,
-                "DISSOLVE": False,
-                "OUTPUT": "memory:buffered_zones",
-            },
-        )
-        zone_layer = buf_result["OUTPUT"]
-    else:
-        zone_layer = layer
-
-    # Sum line lengths within each polygon
-    result = processing.run(
-        "native:sumlinelengths",
-        {
-            "POLYGONS": zone_layer,
-            "LINES": line_layer,
-            "LEN_FIELD": "_ln_len_",
-            "COUNT_FIELD": "_ln_cnt_",
-            "OUTPUT": "memory:summed",
-        },
-    )
-    summed = result["OUTPUT"]
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-
-    len_idx = summed.fields().indexFromName("_ln_len_")
-    len_map = {}
-    for feat in summed.getFeatures():
-        len_map[feat.id()] = feat.attribute(len_idx) or 0.0
-
-    for feat in layer.getFeatures():
-        total_len = len_map.get(feat.id(), 0.0)
-        area = feat.geometry().area()
-        density = total_len / area if area > 0 else 0
-        layer.changeAttributeValue(feat.id(), idx, density)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": layer.name(), "output_field": output_field}
+    return density(iface, args, lines=True)
 
 
 # =====================================================================
@@ -669,6 +393,7 @@ def _tool_line_density(iface, args: dict[str, Any]) -> dict[str, Any]:
     parameters={
         "type": "object",
         "properties": {
+            "measurement_crs": MEASUREMENT_CRS,
             "layer_name": {
                 "type": "string",
                 "description": "Input layer that receives interpolated values.",
@@ -698,79 +423,41 @@ def _tool_line_density(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_idw_interpolation(iface, args: dict[str, Any]) -> dict[str, Any]:
-    import numpy as np
-    from qgis.core import QgsSpatialIndex
-
+    import math
     layer = require_vector_layer(args["layer_name"])
-    interp_layer = require_vector_layer(args["interpolate_layer"])
-    interp_field = str(args["interpolate_field"])
-    output_field = str(args.get("output_field", "idw_val"))
-    power = float(args.get("power", 2.0))
-    n_neighbors = int(args.get("n_neighbors", 12))
+    samples = require_vector_layer(args["interpolate_layer"])
+    field = args["interpolate_field"]
+    if samples.fields().indexFromName(field) < 0:
+        raise ValueError(f"Unknown interpolation field {field}")
+    power = float(args.get("power", 2))
+    neighbors = int(args.get("n_neighbors", 12))
+    if not math.isfinite(power) or power <= 0 or neighbors <= 0:
+        raise ValueError("power and n_neighbors must be positive")
+    crs = measurement_crs(layer, args)
+    values = {}
+    for feature in samples.getFeatures():
+        try:
+            value = float(feature[field])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            values[feature.id()] = value
+    index = index_layer(samples, crs, values)
 
-    # Build spatial index and value lookup for interpolation layer
-    index = QgsSpatialIndex(interp_layer.getFeatures())
-    field_idx = interp_layer.fields().indexFromName(interp_field)
-    if field_idx < 0:
-        raise ValueError(f"Field '{interp_field}' not found in '{interp_layer.name()}'")
+    def interpolate(geom):
+        center = geom.centroid()
+        pairs = [(center.distance(index.geometry(i)), values[i])
+                 for i in index.nearestNeighbor(center, neighbors)]
+        if not pairs:
+            raise ValueError("No interpolation samples")
+        exact = [v for d, v in pairs if d == 0]
+        if exact:
+            return sum(exact) / len(exact)
+        scale = min(d for d, _ in pairs)
+        weights = [(scale / d) ** power for d, _ in pairs]
+        return sum(w * v for w, (_, v) in zip(weights, pairs)) / sum(weights)
 
-    interp_data = {}  # fid -> (geometry, value)
-    for f in interp_layer.getFeatures():
-        val = f.attribute(field_idx)
-        if val is not None:
-            try:
-                interp_data[f.id()] = (f.geometry(), float(val))
-            except (ValueError, TypeError):
-                pass
-
-    if not interp_data:
-        raise ValueError(f"No valid numeric values in field '{interp_field}'")
-
-    if not layer.startEditing():
-        raise ValueError("Could not start editing layer")
-
-    layer.dataProvider().addAttributes([QgsField(output_field, QVariant.Double)])
-    layer.updateFields()
-    idx = layer.fields().indexFromName(output_field)
-
-    for feat in layer.getFeatures():
-        geom = feat.geometry()
-        centroid = geom.centroid()
-        pt = centroid.asPoint()
-
-        nearest_ids = index.nearestNeighbor(pt, n_neighbors)
-
-        weights_arr = []
-        values_arr = []
-        for nid in nearest_ids:
-            data = interp_data.get(nid)
-            if data is None:
-                continue
-            n_geom, n_val = data
-            dist = geom.distance(n_geom)
-            if dist == 0:
-                # Exact location match — use value directly
-                weights_arr = [1.0]
-                values_arr = [n_val]
-                break
-            w = 1.0 / (dist ** power)
-            weights_arr.append(w)
-            values_arr.append(n_val)
-
-        if weights_arr:
-            w_arr = np.array(weights_arr)
-            v_arr = np.array(values_arr)
-            idw_value = float(np.sum(w_arr * v_arr) / np.sum(w_arr))
-            layer.changeAttributeValue(feat.id(), idx, idw_value)
-
-    if not layer.commitChanges():
-        layer.rollBack()
-        raise ValueError(layer.commitError() or "commitChanges failed")
-
-    layer.triggerRepaint()
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": layer.name(), "output_field": output_field}
+    return write_metric(iface, layer, crs, args.get("output_field", "idw_val"), interpolate, field)
 
 
 # =====================================================================
@@ -806,20 +493,9 @@ def _tool_suitability_select(iface, args: dict[str, Any]) -> dict[str, Any]:
     predicate = str(args.get("predicate", "intersects")).lower()
     output_name = str(args.get("output_name", "selected"))
 
-    # Map predicate names to native:extractbylocation codes
-    pred_map = {
-        "intersects": 0,
-        "contains": 1,
-        "disjoint": 2,
-        "equals": 3,
-        "touches": 4,
-        "overlaps": 5,
-        "within": 6,
-        "crosses": 7,
-    }
-    pred_code = pred_map.get(predicate, 0)
+    pred_code = predicate_code(predicate)
 
-    result = processing.run(
+    result = run_processing(
         "native:extractbylocation",
         {
             "INPUT": layer,
@@ -869,7 +545,7 @@ def _tool_erase(iface, args: dict[str, Any]) -> dict[str, Any]:
     erase_layer = require_vector_layer(args["erase_layer"])
     output_name = str(args.get("output_name", "erased"))
 
-    result = processing.run(
+    result = run_processing(
         "native:difference",
         {
             "INPUT": layer,
@@ -878,13 +554,4 @@ def _tool_erase(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    out_layer = result["OUTPUT"]
-    out_layer.setName(output_name)
-    QgsProject.instance().addMapLayer(out_layer)
-    refresh_canvas(iface)
-
-    return {
-        "ok": True,
-        "layer_name": output_name,
-        "features": out_layer.featureCount(),
-    }
+    return publish_vector(iface, result.get("OUTPUT"), output_name)

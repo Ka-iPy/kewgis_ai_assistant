@@ -4,9 +4,7 @@ This catches short-form Qt enum regressions (for example ``Qt.AlignCenter``
 instead of ``Qt.AlignmentFlag.AlignCenter``) which raise ``AttributeError`` in
 PyQt6 during class-body evaluation.
 
-The plugin package is auto-discovered: the first sibling directory of
-``tests/`` that contains a ``metadata.txt`` is treated as the plugin root,
-so this file does not need to be edited per-plugin.
+The bundled package is embedded in Gaia, whose metadata is at the repository root.
 """
 
 import importlib
@@ -18,7 +16,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _find_plugin_root() -> pathlib.Path:
-    """Return the plugin package directory (the one with metadata.txt)."""
+    """Prefer the embedded distribution and retain standalone discovery."""
+    bundled = REPO_ROOT / "geoai"
+    if (bundled / "__init__.py").is_file() and (bundled / "core").is_dir():
+        return bundled
     candidates = [
         p.parent for p in REPO_ROOT.glob("*/metadata.txt") if p.parent.name != "tests"
     ]

@@ -1,12 +1,9 @@
 from qgis.PyQt.QtCore import QCoreApplication, QVariant
 from qgis.core import (QgsProcessingAlgorithm, QgsProcessingParameterVectorLayer,
                        QgsProcessingParameterBoolean, QgsProcessingParameterCrs,
-                       QgsProcessingParameterEnum, QgsField, QgsDistanceArea,
-                       QgsProject, QgsWkbTypes, QgsProcessingParameterNumber,
-                       QgsFeatureSink, QgsProcessingException,
-                       QgsProcessingParameterFeatureSink, QgsUnitTypes, QgsExpression,
-                       QgsExpressionContext, QgsExpressionContextUtils, QgsFeature,
-                       QgsCoordinateTransform, QgsVectorFileWriter)
+                       QgsProcessingParameterEnum, QgsField, QgsWkbTypes, QgsProcessingParameterNumber,
+                       QgsProcessingException,
+                       QgsProcessingParameterFeatureSink, QgsUnitTypes)
 
 class CalculatePolygonGeometryAlgorithm(QgsProcessingAlgorithm):
     INPUT = 'INPUT'
@@ -138,6 +135,14 @@ class CalculatePolygonGeometryAlgorithm(QgsProcessingAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterBoolean(
+                "OVERWRITE_FIELDS",
+                self.tr("Replace values in existing output fields when updating in place"),
+                defaultValue=False,
+                optional=True,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterCrs(
                 self.CRS,
                 self.tr('CRS for calculations'),
@@ -161,6 +166,8 @@ class CalculatePolygonGeometryAlgorithm(QgsProcessingAlgorithm):
         selected_only = self.parameterAsBool(parameters, self.SELECTED_ONLY, context)
         update_existing = self.parameterAsBool(parameters, self.UPDATE_EXISTING, context)
 
+        if source is None:
+            raise QgsProcessingException("Missing input layer")
         if not crs.isValid():
             crs = source.crs()
 
@@ -171,82 +178,12 @@ class CalculatePolygonGeometryAlgorithm(QgsProcessingAlgorithm):
         area_field = f'a_{area_unit_suffix}'
         perimeter_field = f'p_{perimeter_unit_suffix}'
 
-        source_area_unit = QgsUnitTypes.distanceToAreaUnit(crs.mapUnits())
-        area_conv_factor = QgsUnitTypes.fromUnitToUnitFactor(source_area_unit, area_unit)
-        perimeter_conv_factor = QgsUnitTypes.fromUnitToUnitFactor(crs.mapUnits(), perimeter_unit)
-
-        fields = source.fields()
-        if area_field not in fields.names():
-            fields.append(QgsField(area_field, QVariant.Double, len=20, prec=precision))
-        if perimeter_field not in fields.names():
-            fields.append(QgsField(perimeter_field, QVariant.Double, len=20, prec=precision))
-
-        if update_existing:
-            if area_field not in source.fields().names():
-                source.dataProvider().addAttributes([QgsField(area_field, QVariant.Double, len=20, prec=precision)])
-            if perimeter_field not in source.fields().names():
-                source.dataProvider().addAttributes([QgsField(perimeter_field, QVariant.Double, len=20, prec=precision)])
-            source.updateFields()
-            sink = source
-            sink_id = self.INPUT
-        else:
-            (sink, dest_id) = self.parameterAsSink(parameters, self.OUTPUT, context,
-                                                   fields, source.wkbType(), source.crs())
-
-        features = source.getSelectedFeatures() if selected_only else source.getFeatures()
-        total = 100.0 / (source.selectedFeatureCount() if selected_only else source.featureCount())
-
-        distance_area = QgsDistanceArea()
-        distance_area.setEllipsoid(crs.ellipsoidAcronym())
-        distance_area.setSourceCrs(source.crs(), QgsProject.instance().transformContext())
-
-        transform = QgsCoordinateTransform(source.crs(), crs, QgsProject.instance()) if source.crs() != crs else None
-
-        if update_existing:
-            source.startEditing()
-
-        for current, feature in enumerate(features):
-            if feedback.isCanceled():
-                break
-
-            if calculation_method == 1:  # Ellipsoidal
-                area = distance_area.measureArea(feature.geometry())
-                perimeter = distance_area.measurePerimeter(feature.geometry())
-            else:  # Cartesian
-                if transform:
-                    transformed_geom = feature.geometry()
-                    transformed_geom.transform(transform)
-                    area = transformed_geom.area()
-                    perimeter = transformed_geom.length()
-                else:
-                    area = feature.geometry().area()
-                    perimeter = feature.geometry().length()
-
-            area = area * area_conv_factor
-            perimeter = perimeter * perimeter_conv_factor
-            area = round(area, precision)
-            perimeter = round(perimeter, precision)
-
-            if update_existing:
-                area_idx = source.fields().indexOf(area_field)
-                perimeter_idx = source.fields().indexOf(perimeter_field)
-                source.changeAttributeValue(feature.id(), area_idx, area)
-                source.changeAttributeValue(feature.id(), perimeter_idx, perimeter)
-            else:
-                new_feature = QgsFeature(fields)
-                new_feature.setGeometry(feature.geometry())
-                for field in source.fields():
-                    new_feature[field.name()] = feature[field.name()]
-                new_feature[area_field] = area
-                new_feature[perimeter_field] = perimeter
-                sink.addFeature(new_feature, QgsFeatureSink.FastInsert)
-
-            feedback.setProgress(int(current * total))
-
-        if update_existing:
-            source.commitChanges()
-
-        return {self.OUTPUT: sink.id() if update_existing else dest_id}
+        from .feature_calculator import calculate, measurements
+        fields = [QgsField(area_field, QVariant.Double, len=20, prec=precision),
+                  QgsField(perimeter_field, QVariant.Double, len=20, prec=precision)]
+        evaluate = measurements(source, crs, context, calculation_method == 1, perimeter_unit, precision, area_unit)
+        return calculate(self, parameters, context, feedback, source, fields, evaluate,
+                         update=update_existing, selected=selected_only)
 
     def get_abbreviated_unit_name(self, unit, is_area=True):
         unit_str = QgsUnitTypes.toString(unit).lower()

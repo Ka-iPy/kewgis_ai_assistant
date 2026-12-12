@@ -1,230 +1,155 @@
-"""AiWorker — QThread-based background worker for the AI tool-calling loop.
-
-Runs LLM HTTP calls off the main thread so the QGIS UI stays responsive.
-Tool execution is marshalled back to the main thread via Qt signals because
-the QGIS API is NOT thread-safe.
-"""
+"""Drive model requests off the GUI thread, synchronizing QGIS calls by ID."""
 
 from __future__ import annotations
 
 import copy
 import json
 import threading
-from typing import Any, Optional
+from concurrent.futures import ThreadPoolExecutor, wait
 
-from qgis.PyQt.QtCore import QMutex, QThread, QWaitCondition, pyqtSignal
+from qgis.PyQt.QtCore import QThread, pyqtSignal, pyqtSlot
+
+from .tool_results import PAGE_TOOL, ResultPages
+
+# A dock can disappear before a request returns. Retain its QThread until finished.
+_RUNNING = set()
+_HTTP = ThreadPoolExecutor(max_workers=3, thread_name_prefix="gaia-chat")
 
 
 class AiWorker(QThread):
-    """Background worker that drives the LLM ↔ tool-execution loop.
-
-    Signals
-    -------
-    status_update(str)
-        Current activity description for the status panel.
-    append_log(str, str)
-        (who, text) — ask the UI to append a chat log entry.
-    request_tool(str, str, str)
-        (call_id, tool_name, args_json) — ask the main thread to execute a tool.
-        The main thread MUST call ``deliver_tool_result()`` when done.
-    finished_ok(list)
-        Emitted on success with the final internal messages list.
-    finished_error(str)
-        Emitted on failure with an error description.
-    """
-
     status_update = pyqtSignal(str)
     append_log = pyqtSignal(str, str)
-    request_tool = pyqtSignal(str, str, str)  # call_id, tool_name, args_json
+    request_tool = pyqtSignal(str, str, str)
     finished_ok = pyqtSignal(list)
     finished_error = pyqtSignal(str)
 
     def __init__(
         self,
-        url: str,
-        api_key: str,
-        model: str,
-        provider: str,
-        messages: list[dict[str, Any]],
-        active_tools: list[dict[str, Any]],
-        internal_messages: list[dict[str, Any]],
-        max_rounds: int = 1000,
-        max_tool_payload: int = 2000,
+        url,
+        api_key,
+        model,
+        provider,
+        messages,
+        active_tools,
+        internal_messages,
+        max_rounds=50,
+        max_tool_payload=2000,
         parent=None,
     ):
         super().__init__(parent)
-        self._url = url
-        self._api_key = api_key
-        self._model = model
+        self._config = (url, api_key, model)
         self._provider = provider
-        self._messages = messages           # the API messages list
-        self._active_tools = active_tools
-        self._internal_messages = internal_messages  # dock's _messages list (copy)
+        self._messages = messages
+        self._active_tools = [*active_tools, PAGE_TOOL]
+        self._names = {tool["function"]["name"] for tool in self._active_tools}
+        self._internal_messages = internal_messages
         self._max_rounds = max_rounds
-        self._max_tool_payload = max_tool_payload
+        self._pages = ResultPages(max_tool_payload)
+        self._condition = threading.Condition()
+        self._cancelled = threading.Event()
+        self._pending = None
+        self._tool_result = None
+        self.finished.connect(self._release)
 
-        # -- Thread synchronisation for tool execution --------------------
-        self._tool_mutex = QMutex()
-        self._tool_cond = QWaitCondition()
-        self._tool_result: Optional[str] = None   # set by main thread
+    def start(self):
+        _RUNNING.add(self)
+        super().start()
 
-        # -- Cancel flag --------------------------------------------------
-        self._cancel_lock = threading.Lock()
-        self._cancelled = False
-
-    # ------------------------------------------------------------------
-    # Public API (called from main thread)
-    # ------------------------------------------------------------------
+    @pyqtSlot()
+    def _release(self):
+        _RUNNING.discard(self)
 
     def cancel(self):
-        """Request cancellation — checked between rounds."""
-        with self._cancel_lock:
-            self._cancelled = True
+        with self._condition:
+            self._cancelled.set()
+            self._condition.notify_all()
 
-    def is_cancel_requested(self) -> bool:
-        """Thread-safe cancel flag for main-thread tools (processing, subprocess waits)."""
-        with self._cancel_lock:
-            return self._cancelled
+    def is_cancel_requested(self):
+        return self._cancelled.is_set()
 
-    def deliver_tool_result(self, result_json: str):
-        """Called from the main thread after executing a tool.
+    def _check(self):
+        if self._cancelled.is_set():
+            raise InterruptedError("Cancelled by user.")
 
-        Wakes the worker thread so it can continue the loop.
-        """
-        self._tool_mutex.lock()
-        self._tool_result = result_json
-        self._tool_cond.wakeAll()
-        self._tool_mutex.unlock()
+    def deliver_tool_result(self, call_id, result_json):
+        with self._condition:
+            if self._pending != call_id or self._tool_result is not None or self.is_cancel_requested():
+                return False
+            self._tool_result = result_json
+            self._condition.notify_all()
+            return True
 
-    # ------------------------------------------------------------------
-    # Worker thread entry point
-    # ------------------------------------------------------------------
+    def _tool(self, tc):
+        self._check()
+        if not tc.id or tc.name not in self._names:
+            return json.dumps({"ok": False, "error": "Missing call ID or unavailable tool"})
+        try:
+            args = json.loads(tc.arguments_json or "{}")
+            if not isinstance(args, dict):
+                raise ValueError()
+        except (ValueError, TypeError):
+            return json.dumps({"ok": False, "error": "Expected a JSON object for tool arguments"})
+        if tc.name == "gaia_result_page":
+            return self._pages.read(str(args.get("result_id")), args.get("offset"))
+        self.status_update.emit(f"Running: {tc.name}")
+        with self._condition:
+            self._pending = tc.id
+            self._tool_result = None
+        self.request_tool.emit(tc.id, tc.name, json.dumps(args, ensure_ascii=False))
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._tool_result is not None or self.is_cancel_requested()
+            )
+            self._pending = None
+            self._check()
+            return self._pages.encode(self._tool_result)
+
+    def _completion(self):
+        from .ai_client import chat_completion
+
+        # HTTP may take longer than the UI lifetime. A canceled call has no Qt callbacks.
+        future = _HTTP.submit(
+            chat_completion,
+            *self._config,
+            self._messages,
+            tools=self._active_tools,
+            provider=self._provider,
+        )
+        while not future.done():
+            if self.is_cancel_requested():
+                future.cancel()
+                self._check()
+            wait([future], timeout=0.1)
+        self._check()
+        return future.result()
+
+    def _remember(self, message):
+        self._messages.append(message)
+        self._internal_messages.append(copy.deepcopy(message))
 
     def run(self):
-        """Main loop — runs entirely in the background thread."""
-        from .ai_client import AiClientError, chat_completion
-
         try:
-            for _round in range(self._max_rounds):
-                # --- Check cancellation --------------------------------
-                with self._cancel_lock:
-                    if self._cancelled:
-                        self.finished_error.emit("Cancelled by user.")
-                        return
-
-                # --- LLM call (blocking HTTP, but we're off-main) ------
+            for _ in range(self._max_rounds):
+                self._check()
                 self.status_update.emit("Thinking…")
-                try:
-                    result = chat_completion(
-                        self._url,
-                        self._api_key,
-                        self._model,
-                        self._messages,
-                        tools=self._active_tools,
-                        provider=self._provider,
-                    )
-                except AiClientError as e:
-                    self.finished_error.emit(str(e))
-                    return
-
-                # --- Append assistant message --------------------------
-                self._messages.append(result.assistant_message)
-                self._internal_messages.append(
-                    copy.deepcopy(result.assistant_message)
-                )
-
-                assistant_text = result.assistant_message.get("content")
-                has_text = isinstance(assistant_text, str) and assistant_text.strip()
-
-                if has_text:
-                    self.append_log.emit("Assistant", assistant_text.strip())
-
-                # --- No tool calls → we're done -----------------------
+                result = self._completion()
+                self._check()
+                self._remember(result.assistant_message)
+                content = result.assistant_message.get("content")
+                text = content.strip() if isinstance(content, str) else ""
+                if text:
+                    self.append_log.emit("Assistant", text)
                 if not result.tool_calls:
-                    if not has_text:
-                        c = result.assistant_message.get("content")
-                        tail = c.strip() if isinstance(c, str) else ""
-                        self.append_log.emit("Assistant", tail or "(no text)")
-                    break
-
-                if not has_text:
-                    self.append_log.emit("Assistant", "(calling tools…)")
-
-                # --- Execute each tool call ----------------------------
-                for tc in result.tool_calls:
-                    with self._cancel_lock:
-                        if self._cancelled:
-                            self.finished_error.emit("Cancelled by user.")
-                            return
-
-                    if not tc.name:
-                        body = json.dumps(
-                            {"ok": False, "error": "missing tool name"}
-                        )
-                    else:
-                        try:
-                            args = (
-                                json.loads(tc.arguments_json)
-                                if tc.arguments_json
-                                else {}
-                            )
-                            if not isinstance(args, dict):
-                                args = {}
-                        except json.JSONDecodeError:
-                            body = json.dumps(
-                                {"ok": False, "error": "invalid JSON in tool arguments"}
-                            )
-                        else:
-                            # Marshal tool execution to main thread
-                            self.status_update.emit(f"Running: {tc.name}")
-                            self.request_tool.emit(
-                                tc.id, tc.name, json.dumps(args, ensure_ascii=False)
-                            )
-
-                            # Wait for main thread to deliver the result
-                            self._tool_mutex.lock()
-                            self._tool_result = None
-                            while self._tool_result is None:
-                                with self._cancel_lock:
-                                    if self._cancelled:
-                                        body = json.dumps(
-                                            {"ok": False, "error": "Cancelled by user."}
-                                        )
-                                        self._tool_mutex.unlock()
-                                        self.finished_error.emit("Cancelled by user.")
-                                        return
-                                self._tool_cond.wait(self._tool_mutex, 200)
-                            if self._tool_result is not None:
-                                body = self._tool_result
-                            self._tool_mutex.unlock()
-
-                    # Log tool result
-                    preview = body if len(body) <= 1200 else body[:1200] + "…"
-                    self.append_log.emit("Tool", f"{tc.name}\n{preview}")
-
-                    # Append to messages
-                    safe_body = (
-                        body
-                        if len(body) <= self._max_tool_payload
-                        else body[: self._max_tool_payload] + "..."
-                    )
-                    tool_msg = {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": safe_body,
-                    }
-                    self._messages.append(tool_msg)
-                    self._internal_messages.append(copy.deepcopy(tool_msg))
-
-                self.status_update.emit("Thinking…")
-            else:
-                self.finished_error.emit(
-                    f"Stopped: too many tool rounds ({self._max_rounds})."
-                )
-                return
-
-            # Success
-            self.finished_ok.emit(self._internal_messages)
-
-        except Exception as e:
-            self.finished_error.emit(f"Worker error: {e}")
+                    self._check()
+                    if not text:
+                        self.append_log.emit("Assistant", "(no text)")
+                    self.finished_ok.emit(self._internal_messages)
+                    return
+                for call in result.tool_calls:
+                    body = self._tool(call)
+                    self._check()
+                    self.append_log.emit("Tool", f"{call.name}\n{body}")
+                    self._remember({"role": "tool", "tool_call_id": call.id, "content": body})
+            self.finished_error.emit(f"Stopped after {self._max_rounds} tool rounds.")
+        except Exception as exc:
+            self.finished_error.emit(str(exc))

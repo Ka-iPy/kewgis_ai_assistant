@@ -8,7 +8,28 @@ from qgis.core import QgsProject
 
 from .helpers import refresh_canvas, require_layer, require_vector_layer
 from .registry import registry
+from .processing_outputs import publish_vector
 from .run_context import run_processing
+from .spatial import PREDICATES, predicate_code
+
+
+def raster_output():
+    from qgis.core import QgsProcessingUtils
+    return QgsProcessingUtils.generateTempFilename("result.tif")
+
+
+def load_raster(result, output_name, iface):
+    import os
+    from qgis.core import QgsRasterLayer
+    path = result.get("OUTPUT")
+    if not isinstance(path, str) or not os.path.isfile(path):
+        raise ValueError("Processing returned no raster file")
+    layer = QgsRasterLayer(path, output_name)
+    if not layer.isValid() or not layer.crs().isValid() or not QgsProject.instance().addMapLayer(layer):
+        raise ValueError(f"Cannot load {path}")
+    refresh_canvas(iface)
+    return {"ok": True, "layer_name": layer.name(), "layer_id": layer.id(),
+            "path": path, "crs": layer.crs().authid()}
 
 
 # ── qgis_clip ────────────────────────────────────────────────────────
@@ -41,12 +62,7 @@ def _tool_clip(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    out = result["OUTPUT"]
-    out.setName(output_name)
-    QgsProject.instance().addMapLayer(out)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "features": out.featureCount()}
+    return publish_vector(iface, result.get("OUTPUT"), output_name)
 
 
 # ── qgis_dissolve ────────────────────────────────────────────────────
@@ -86,12 +102,7 @@ def _tool_dissolve(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    out = result["OUTPUT"]
-    out.setName(output_name)
-    QgsProject.instance().addMapLayer(out)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "features": out.featureCount()}
+    return publish_vector(iface, result.get("OUTPUT"), output_name)
 
 
 # ── qgis_merge_layers ────────────────────────────────────────────────
@@ -132,12 +143,7 @@ def _tool_merge_layers(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    out = result["OUTPUT"]
-    out.setName(output_name)
-    QgsProject.instance().addMapLayer(out)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "features": out.featureCount()}
+    return publish_vector(iface, result.get("OUTPUT"), output_name)
 
 
 # ── qgis_reproject_layer ─────────────────────────────────────────────
@@ -175,12 +181,7 @@ def _tool_reproject_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    out = result["OUTPUT"]
-    out.setName(output_name)
-    QgsProject.instance().addMapLayer(out)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "crs": target_crs, "features": out.featureCount()}
+    return publish_vector(iface, result.get("OUTPUT"), output_name)
 
 
 # ── qgis_select_by_location ──────────────────────────────────────────
@@ -190,8 +191,8 @@ def _tool_reproject_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
     name="qgis_select_by_location",
     description=(
         "Select features in a layer based on their spatial relationship to features in another layer. "
-        "Predicates: 0=intersects, 1=contains, 2=disjoint, 3=equals, 4=touches, 5=within, "
-        "6=overlaps, 7=crosses. Method: 0=new selection, 1=add, 2=select within, 3=remove."
+        + "Predicates: " + ", ".join(f"{v}={k}" for k, v in PREDICATES.items())
+        + ". Method: 0=new selection, 1=add, 2=select within, 3=remove."
     ),
     parameters={
         "type": "object",
@@ -199,8 +200,8 @@ def _tool_reproject_layer(iface, args: dict[str, Any]) -> dict[str, Any]:
             "input_layer": {"type": "string", "description": "Layer to select features from."},
             "intersect_layer": {"type": "string", "description": "Layer to compare against."},
             "predicate": {
-                "type": ["integer", "array"],
-                "items": {"type": "integer"},
+                "type": ["integer", "string", "array"],
+                "items": {"type": ["integer", "string"]},
                 "description": "Spatial predicate(s). Default: 0 (intersects).",
             },
             "method": {
@@ -218,8 +219,9 @@ def _tool_select_by_location(iface, args: dict[str, Any]) -> dict[str, Any]:
     intersect = require_vector_layer(args["intersect_layer"])
 
     predicate = args.get("predicate", [0])
-    if isinstance(predicate, int):
+    if not isinstance(predicate, list):
         predicate = [predicate]
+    predicate = [predicate_code(p) for p in predicate]
     method = int(args.get("method", 0))
 
     run_processing(
@@ -263,17 +265,15 @@ def _tool_select_by_location(iface, args: dict[str, Any]) -> dict[str, Any]:
 )
 def _tool_clip_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
 
-    import tempfile
-    import os
 
     raster = require_layer(args["raster_layer"])
     mask = require_vector_layer(args["mask_layer"])
     output_name = str(args.get("output_name", "clipped_raster"))
     crop = args.get("crop_to_cutline", True)
 
-    out_path = os.path.join(tempfile.gettempdir(), f"{output_name}.tif")
+    out_path = raster_output()
 
-    run_processing(
+    result = run_processing(
         "gdal:cliprasterbymasklayer",
         {
             "INPUT": raster,
@@ -283,16 +283,7 @@ def _tool_clip_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    from qgis.core import QgsRasterLayer
-
-    out_layer = QgsRasterLayer(out_path, output_name)
-    if not out_layer.isValid():
-        raise ValueError(f"Failed to load clipped raster from {out_path}")
-
-    QgsProject.instance().addMapLayer(out_layer)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "path": out_path}
+    return load_raster(result, output_name, iface)
 
 
 # ── qgis_warp_raster ─────────────────────────────────────────────────
@@ -316,16 +307,14 @@ def _tool_clip_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
 )
 def _tool_warp_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
 
-    import tempfile
-    import os
 
     raster = require_layer(args["raster_layer"])
     target_crs = str(args["target_crs"])
     output_name = str(args.get("output_name", "warped_raster"))
 
-    out_path = os.path.join(tempfile.gettempdir(), f"{output_name}.tif")
+    out_path = raster_output()
 
-    run_processing(
+    result = run_processing(
         "gdal:warpreproject",
         {
             "INPUT": raster,
@@ -334,16 +323,7 @@ def _tool_warp_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    from qgis.core import QgsRasterLayer
-
-    out_layer = QgsRasterLayer(out_path, output_name)
-    if not out_layer.isValid():
-        raise ValueError(f"Failed to load warped raster from {out_path}")
-
-    QgsProject.instance().addMapLayer(out_layer)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "crs": target_crs, "path": out_path}
+    return load_raster(result, output_name, iface)
 
 
 # ── qgis_raster_calculator ───────────────────────────────────────────
@@ -374,8 +354,6 @@ def _tool_warp_raster(iface, args: dict[str, Any]) -> dict[str, Any]:
 )
 def _tool_raster_calculator(iface, args: dict[str, Any]) -> dict[str, Any]:
 
-    import tempfile
-    import os
 
     expression = str(args["expression"])
     layer_names = args.get("layers", [])
@@ -387,9 +365,9 @@ def _tool_raster_calculator(iface, args: dict[str, Any]) -> dict[str, Any]:
     if ref is None:
         raise ValueError("At least one raster layer must be specified.")
 
-    out_path = os.path.join(tempfile.gettempdir(), f"{output_name}.tif")
+    out_path = raster_output()
 
-    run_processing(
+    result = run_processing(
         "qgis:rastercalculator",
         {
             "EXPRESSION": expression,
@@ -398,13 +376,4 @@ def _tool_raster_calculator(iface, args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    from qgis.core import QgsRasterLayer
-
-    out_layer = QgsRasterLayer(out_path, output_name)
-    if not out_layer.isValid():
-        raise ValueError(f"Failed to load raster calculator result from {out_path}")
-
-    QgsProject.instance().addMapLayer(out_layer)
-    refresh_canvas(iface)
-
-    return {"ok": True, "layer_name": output_name, "path": out_path}
+    return load_raster(result, output_name, iface)

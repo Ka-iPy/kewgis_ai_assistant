@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import urllib.parse
 from typing import Any
 
-from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+from qgis.core import QgsProject, QgsRasterLayer
 
 from .helpers import (
     get_api_key,
-    geojson_to_memory_layer,
     http_get_bytes,
     http_get_json,
     http_post_form,
@@ -402,10 +400,7 @@ def _tool_iri_catalog(iface, args: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         catalog_url = f"{_IRI_BASE}/{path}/"
         try:
-            import urllib.request
-            req = urllib.request.Request(catalog_url, headers={"User-Agent": "GAIA-alpha/0.2"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                html = resp.read().decode("utf-8", errors="replace")
+            html = http_get_bytes(catalog_url, timeout=20).decode("utf-8", errors="replace")
             import re
             links = re.findall(r'href="\./([\w.]+)/"', html)
             return {
@@ -628,7 +623,7 @@ def _tool_xyz_tiles(iface, args: dict[str, Any]) -> dict[str, Any]:
         "  • Automatic geocoding of location names\n"
         "  • STAC search for HLS-L30 (Landsat) and HLS-S30 (Sentinel-2)\n"
         "  • Automatic scene ranking by cloud cover and AOI overlap\n"
-        "  • Direct loading into QGIS via /vsicurl/ (no local download needed)\n\n"
+        "  • Load one chosen band as a temporary local GeoTIFF (default red B04)\n\n"
         "Use this for any request like 'find imagery for X' or 'add satellite data'."
     ),
     parameters={
@@ -653,8 +648,11 @@ def _tool_xyz_tiles(iface, args: dict[str, Any]) -> dict[str, Any]:
             },
             "dataset": {
                 "type": "string",
-                "description": "Dataset: 'hls-l30' (Landsat) or 'hls-s30' (Sentinel-2). Default: hls-s30.",
-                "default": "hls-s30",
+                "description": "hls2-l30 (Landsat) or hls2-s30 (Sentinel-2).",
+                "default": "hls2-s30",
+            },
+            "band": {
+                "type": "string", "description": "HLS spectral band, e.g. B04 for red.", "default": "B04",
             },
             "max_cloud_cover": {
                 "type": "number",
@@ -665,19 +663,11 @@ def _tool_xyz_tiles(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_fetch_stac_imagery(iface, args: dict[str, Any]) -> dict[str, Any]:
-    from .dependency_manager import ensure_geoai_dependency
-    from datetime import datetime, timedelta
+    import threading
+    from qgis.core import QgsProcessingUtils
+    from .background import run_io
+    from .stac import fetch_band
 
-    # 1. Ensure dependencies
-    for dep in ["pystac_client", "planetary_computer", "rasterio"]:
-        res = ensure_geoai_dependency(dep)
-        if res["status"] == "error":
-            return res
-
-    import pystac_client
-    import planetary_computer
-    
-    # 2. Resolve BBOX
     bbox = args.get("bbox")
     location = args.get("location")
     
@@ -696,7 +686,6 @@ def _tool_fetch_stac_imagery(iface, args: dict[str, Any]) -> dict[str, Any]:
             
     if not bbox:
         # Fallback to canvas extent
-        from .helpers import iface_canvas_crs_authid
         if iface:
             rect = iface.mapCanvas().extent()
             # Convert to WGS84 if needed
@@ -710,81 +699,15 @@ def _tool_fetch_stac_imagery(iface, args: dict[str, Any]) -> dict[str, Any]:
         else:
             return {"ok": False, "error": "No location or bbox provided, and no canvas available."}
 
-    # 3. Dates
-    end_date = args.get("end_date") or datetime.now().strftime("%Y-%m-%d")
-    start_date = args.get("start_date") or (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-    
-    # 4. Search
-    catalog = pystac_client.Client.open(
-        "https://planetarycomputer.microsoft.com/api/stac/v1",
-        modifier=planetary_computer.sign_inplace,
-    )
-    
-    dataset = args.get("dataset", "hls-s30")
-    max_cloud = float(args.get("max_cloud_cover", 20))
-    
-    try:
-        search = catalog.search(
-            collections=[dataset],
-            bbox=bbox,
-            datetime=f"{start_date}/{end_date}",
-            query={"eo:cloud_cover": {"lt": max_cloud}},
-            sortby=[{"field": "properties.eo:cloud_cover", "direction": "asc"}]
-        )
-        items = list(search.items())
-    except Exception as e:
-        return {"ok": False, "error": f"STAC search failed: {e}"}
-        
-    if not items:
-        return {"ok": False, "error": f"No imagery found for {location or 'AOI'} between {start_date} and {end_date} with <{max_cloud}% clouds."}
-
-    # 5. Select best item (already sorted by cloud cover)
-    item = items[0]
-    
-    # 6. Resolve Assets (RGB)
-    # HLS assets: B04 (Red), B03 (Green), B02 (Blue)
-    try:
-        # For HLS, we can use the 'browse' asset for a quick look, 
-        # or build a VRT/composite from bands. 
-        # For simplicity and speed, we'll use the 'browse' asset if available, 
-        # or just the Red band as a grayscale layer.
-        # Actually, let's try to load the Red band as a COG.
-        
-        asset_key = "B04" # Red band
-        if asset_key not in item.assets:
-            # Fallback to any available band
-            asset_key = next((k for k in item.assets if k.startswith("B")), None)
-            
-        if not asset_key:
-            return {"ok": False, "error": "No valid spectral bands found in STAC item."}
-            
-        asset_url = item.assets[asset_key].href
-        
-        # 7. Load into QGIS via /vsicurl/
-        vsi_url = f"/vsicurl/{asset_url}"
-        layer_name = f"{dataset.upper()} {item.id} ({asset_key})"
-        
-        rl = QgsRasterLayer(vsi_url, layer_name)
-        if not rl.isValid():
-            # Fallback: try downloading small preview
-            return {"ok": False, "error": f"Failed to load COG from {vsi_url}. Check network or API key."}
-            
-        QgsProject.instance().addMapLayer(rl)
-        
-        # Zoom to layer if it's the first one
-        if len(QgsProject.instance().mapLayers()) == 1:
-            iface.zoomToActiveLayer()
-            
-        refresh_canvas(iface)
-        
-        return {
-            "ok": True,
-            "item_id": item.id,
-            "date": item.properties.get("datetime"),
-            "cloud_cover": item.properties.get("eo:cloud_cover"),
-            "layer_name": layer_name,
-            "message": f"Successfully added {dataset.upper()} imagery from {item.properties.get('datetime')}."
-        }
-        
-    except Exception as e:
-        return {"ok": False, "error": f"Asset resolution failed: {e}"}
+    path = QgsProcessingUtils.generateTempFilename("hls.tif")
+    cancel = threading.Event()
+    scene = run_io(fetch_band, bbox, args, path, cancel, deadline=240, on_cancel=cancel.set)
+    layer_name = f"{scene['dataset'].upper()} {scene['item_id']} ({scene['band']})"
+    raster = QgsRasterLayer(path, layer_name)
+    if not raster.isValid() or not QgsProject.instance().addMapLayer(raster):
+        raise ValueError("The downloaded spectral band could not be added")
+    if iface and len(QgsProject.instance().mapLayers()) == 1:
+        iface.setActiveLayer(raster)
+        iface.zoomToActiveLayer()
+    refresh_canvas(iface)
+    return {"ok": True, **scene, "layer_id": raster.id(), "layer_name": layer_name, "path": path}

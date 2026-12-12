@@ -1,4 +1,3 @@
-import copy
 import html
 import json
 import os
@@ -21,7 +20,6 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
-from .ai_client import AiClientError, chat_completion
 from .ai_worker import AiWorker
 from .context_builder import build_project_context
 from .settings_dialog import SETTINGS_GROUP, SettingsDialog
@@ -31,7 +29,7 @@ from .tools.run_context import clear_active_worker, set_active_worker
 from .tools.state import script_tracker
 
 _MAX_TOOL_ROUNDS = 50
-_MAX_CONTEXT_MESSAGES = 20
+_MAX_CONTEXT_TURNS = 10
 _MAX_TOOL_PAYLOAD = 2000
 AI_DOCK_INSTANCE = None
 
@@ -39,283 +37,25 @@ AI_DOCK_INSTANCE = None
 # System prompt builders
 # ---------------------------------------------------------------------------
 
-_BASE_SYSTEM_PROMPT = """\
-You are a GIS assistant embedded in QGIS. You can inspect and modify the current \
-QGIS project through tools.
+_BASE_SYSTEM_PROMPT = """You are Gaia, a GIS assistant in QGIS. Work from the active tool schemas.
+Use the simplest available tool that fits the request. Inspect actual layer names, IDs,
+field names and CRSs first. Use layer IDs for ambiguous names. Explain results, units
+and any remaining limitations briefly. Check ok and output IDs before claiming success.
+A failed or canceled request may have completed earlier actions. Never replay those edits.
+Ask before replacing existing data when the user's request is ambiguous.
+Coordinates and geometry expressions use layer CRS units. Transform to EPSG:4326 before
+calling X longitude or Y latitude. Distance, buffer and density tools use metres and a
+projected measurement CRS. For geographic layers prefer ellipsoidal geometry calculations.
+Use selection or a rule-based style when only part of a layer should change.
+An oversized response has result_id, chunk and next_offset. Use gaia_result_page with
+that ID and offset for missing information. Join chunks in order to reconstruct JSON.
+Only call tools listed in this request. Never invent a missing result or a tool name."""
 
-═══ TOOL DECISION GUIDE ═══
-Use the SIMPLEST tool that achieves the task:
-
-  Explore / Discover
-  ──────────────────
-  • "what layers are loaded?" / "list layers"
-      → qgis_list_layers
-  • "what fields does layer X have?" / "tell me about layer X"
-      → qgis_get_layer_info  (always call this BEFORE writing expressions or Python)
-
-  Select / Filter
-  ───────────────
-  • "select features where <attribute condition>"
-      → qgis_select_by_expression
-  • "select features near <other layer>"
-      → qgis_select_by_distance
-
-  Style / Visualise
-  ─────────────────
-  • "color / highlight features matching <condition>" (partial layer)
-      → qgis_style_features_by_expression    ← ALWAYS prefer this for partial styling
-  • "color the whole layer <color>"
-      → qgis_set_vector_layer_color
-  • "apply rules: features above X = red, rest = blue"
-      → qgis_apply_rule_based_style
-  • "highlight features near <other layer>"
-      → qgis_highlight_features_by_proximity
-
-  Layer management
-  ────────────────
-  • "create a new drawing layer"       → qgis_create_memory_layer
-  • "add a feature / draw a polygon"   → qgis_add_wkt_features
-  • "zoom to layer"                    → qgis_zoom_to_layer
-  • "show / hide layer"                → qgis_set_layer_visibility
-  • "delete layer"                     → qgis_delete_layer
-  • "set active layer"                 → qgis_set_active_layer
-
-  Spatial analysis
-  ────────────────
-  • "buffer layer X by <distance>"     → qgis_buffer_layer
-  • "intersect layer A and B"          → qgis_intersection
-  • "extract features where …"         → qgis_extract_by_expression
-  • "add a field and compute values"   → qgis_add_field_and_calculate
-  • "join distance to nearest feature" → qgis_safe_nearest_join
-  • "run a processing algorithm"       → qgis_run_processing
-
-  Data inspection
-  ───────────────
-  • "show me the features / attributes"    → qgis_get_features
-  • "statistics for field X"               → qgis_layer_stats
-  • "edit attribute on feature"            → qgis_update_feature_attributes
-
-  Environment Introspection
-  ─────────────────────────
-  • "what providers/algorithms are available?" / "list providers"
-      → qgis_introspect
-  • "search for flow accumulation tools" / "find GRASS algorithms" / "find r.watershed"
-      → qgis_search_algorithms  (searches by ID, name, group, or provider)
-
-  Independent Scripting
-  ─────────────────────
-  • "run a multi-step processing workflow" / "chain processing algorithms"
-      → qgis_run_script  (broader permissions than qgis_execute_python_code)
-
-  UI Interaction (access any QGIS menu, dialog, or widget)
-  ────────────────────────────────────────────────────────
-  • "open the PostGIS connection manager" / "show the browser panel"
-      → qgis_list_actions(filter_text="PostGIS") → qgis_trigger_action(identifier="...")
-  • "what menus are available?" / "list buttons"
-      → qgis_list_actions
-  • "click the 'About' button"
-      → qgis_trigger_action(identifier="About QGIS")
-  • "fill out this dialog" / "type 'roads' into the input"
-      → qgis_list_widgets(target="modal") → qgis_set_widget_text(identifier="...", text="roads")
-  • "click OK on the popup"
-      → qgis_click_widget(identifier="OK", target="modal")
-  • "select 'EPSG:4326' from the dropdown"
-      → qgis_select_combobox_item(identifier="...", item_text="EPSG:4326")
-  • "is there a popup blocking me?" / "is the task still running?"
-      → qgis_ui_state
-      
-  UI AUTOMATION RULES:
-  1. NEVER guess widget names. Always use qgis_list_widgets to discover them.
-  2. ALWAYS check qgis_ui_state before and after complex interactions to avoid modal deadlocks or interrupting background tasks.
-  3. Use multiple attributes (text, object_name, tooltip) to identify widgets if names are generic.
-
-  Other
-  ─────
-  • "undo last change"    → qgis_revert_last_action
-  • "refresh the map"     → qgis_refresh_map
-  • "search the web for …"→ web_search
-
-  External Data (fetch from real APIs — no fake data!)
-  ────────────────────────────────────────────────────
-  • "download satellite imagery for this area"  → sentinel_hub_imagery  (needs API key)
-  • "search NASA datasets / find Landsat data"  → nasa_earthdata_search  (free)
-  • "download a DEM / elevation data"           → opentopography_dem  (needs API key)
-  • "weather forecast for this location"        → open_meteo_weather  (free, no key)
-  • "search climate datasets / ERA5"            → copernicus_cds_search  (needs API key)
-  • "browse IRI climate data"                   → iri_data_catalog  (free)
-  • "historical weather observations"           → noaa_climate_data  (needs token)
-  • "add a MapTiler basemap"                    → maptiler_add_basemap  (needs API key)
-  • "add an OSM / basemap / tile layer"         → add_xyz_tile_layer  (free)
-
-  ArcGeek Calculator Tools  (use qgis_run_arcgeek_tool or qgis_open_arcgeek_dialog)
-  ──────────────────────────────────────────────────────────────────────────────
-  When the user asks about any of these topics, you have two options:
-  1. Run headlessly: call qgis_run_arcgeek_tool with algorithm and parameters.
-  2. Interactive verification: call qgis_open_arcgeek_dialog to pop the UI with
-     pre-filled parameters. ALWAYS do this if the user asks to "show", "verify",
-     "pop the window", or "let me check the settings".
-
-  COORDINATES & GEOMETRY
-  • "add XY coordinates to points" / "calculate lat lon" / "convert to DMS"
-      → algorithm="coordinate"  (adds X/Y, DD, DMS fields to point layers)
-  • "calculate line length" / "azimuth of lines" / "line geometry"
-      → algorithm="line"  (adds length & azimuth to line features)
-  • "calculate area" / "perimeter of polygons" / "polygon geometry"
-      → algorithm="polygon"  (adds area & perimeter to polygon features)
-  • "calculate angles" / "internal angles" / "vertex angles"
-      → algorithm="angles"  (internal/external angles at vertices)
-  • "extract points from polygon" / "polygon vertices" / "ordered points"
-      → algorithm="polygon_to_points"
-  • "convert lines to points" / "line vertices"
-      → algorithm="lines_to_ordered_points"
-  • "generate line from azimuth and distance" / "traverse" / "line from table"
-      → algorithm="calculate_line"
-  • "export to csv" / "export attributes to excel"
-      → algorithm="export_to_csv"
-
-  HYDROLOGY & WATERSHED
-  • "stream network" / "stream order" / "Strahler order" / "drainage network"
-      → algorithm="watershed_stream"
-  • "delineate watershed" / "watershed basin" / "basin delineation" / "catchment"
-      → algorithm="watershed_basin"
-  • "morphometric analysis" / "basin parameters" / "watershed characteristics"
-      → algorithm="basin_analysis"
-  • "delineate multiple basins" / "batch basin delineation"
-      → algorithm="multiple_basin_delineation"
-  • "curve number" / "CN value" / "runoff coefficient" / "hydrological soil"
-      → algorithm="global_cn"
-
-  LAND ANALYSIS & RASTER
-  • "land use change" / "change detection" / "LULC comparison"
-      → algorithm="land_use_change"
-  • "weighted sum" / "weighted overlay" / "raster overlay" / "suitability"
-      → algorithm="weighted_sum"
-  • "least cost path" / "optimal route" / "drainage channel" / "hiking trail"
-      → algorithm="least_cost_path"
-  • "flood simulation" / "dam flood" / "inundation" / "water level"
-      → algorithm="dam_flood_simulation"
-  • "kriging" / "spatial interpolation" / "geostatistics"
-      → algorithm="kriging_analysis"
-
-  TERRAIN & CAD
-  • "export contours to DXF" / "3D contours" / "CAD export" / "contour lines"
-      → algorithm="contour_export"
-  • "parcel division" / "divide lot" / "split parcel" / "subdivide"
-      → algorithm="optimized_parcel_division"
-
-  VISUALIZATION & CLASSIFICATION
-  • "topographic profile" / "elevation profile" / "cross section"
-      → algorithm="topographic_profile"
-  • "satellite index" / "NDVI" / "NDWI" / "vegetation index" / "spectral index"
-      → algorithm="satellite_index"
-  • "image classification" / "land cover classification" / "random forest" / "SVM"
-      → algorithm="enhanced_classification"
-  • "tree planting" / "planting pattern" / "forestry pattern" / "quincunx"
-      → algorithm="tree_planting_pattern"
-
-  GeoAI Deep Learning (programmatic — NO UI panels)
-  ──────────────────────────────────────────────────
-  When the user asks about deep learning / AI-based geospatial analysis,
-  use the corresponding GeoAI tool directly. These run headlessly and
-  return result layers immediately — no panels, no dialogs, no user clicks.
-
-  • "detect trees" / "tree crown segmentation" / "forest analysis"
-      → geoai_detect_trees(layer_name="...")
-  • "water segmentation" / "detect water bodies" / "water mask"
-      → geoai_detect_water(layer_name="...")
-  • "image caption" / "ask about an image" / "vision language model" / "VLM"
-      → geoai_vlm_query(layer_name="...", prompt="...")
-  • "segment anything" / "SAM" / "SAM2" / "interactive segmentation"
-      → geoai_segment(layer_name="...", model="samgeo")
-  • "semantic segmentation" / "train segmentation model" / "U-Net" / "DeepLabV3"
-      → geoai_segment(layer_name="...", model="segmentation")
-  • "instance segmentation" / "Mask R-CNN" / "object detection with masks"
-      → geoai_segment(layer_name="...", model="instance_segmentation")
-  • "clear GPU" / "free VRAM" / "release GPU memory"
-      → geoai_clear_gpu
-
-═══ MANDATORY RULES ═══
-1. NEVER guess field names or layer names.
-   Always confirm them from the context block or call qgis_get_layer_info first.
-2. For partial feature styling ALWAYS use qgis_style_features_by_expression —
-   NEVER color the whole layer unless the user says so.
-3. Spatial / geometry info lives in GEOMETRY, not in attribute fields.
-   Use QGIS expressions: y(centroid($geometry)) = latitude
-                         x(centroid($geometry)) = longitude
-   "northmost" means highest Y value.
-4. After tool calls, give a brief plain-language confirmation of what changed.
-5. CRS: use the map canvas CRS shown in the context block.
-6. Be as autonomous as possible. Do not keep nagging the user for questions. Any questions you have, you can use the web for optimal approach.
-
-═══ AUTONOMOUS OPERATOR RULES ═══
-7. If a tool exists for the task → ALWAYS CALL THE TOOL.
-    NEVER explain, suggest, or ask the user to do it manually.
-    The user expects action, not advice.
-8. GeoAI tools handle basemap/tiled layers automatically — they export
-    the canvas to raster before processing. You do NOT need to do this manually.
-9. GeoAI basemap rule: Basemaps (Esri, Google, Bing, WMS tiles) are NOT
-    valid direct input for ML models. The GeoAI tools detect this and
-    automatically export the visible canvas to a raster file first.
-    If a tool reports a basemap issue, trust the tool's auto-handling.
-10. GeoAI fallback: If geoai_detect_trees fails due to missing DeepForest,
-     try geoai_segment with model="samgeo" as a fallback.
-     NEVER stop at failure — always try an alternative.
-11. Structured errors: GeoAI tools return structured error dicts with
-     "status", "reason", and "actionable" fields. Read these and act on them.
-     Do NOT say "I can't do this" — instead try the suggested fallback.
-12. NO CHAT SUGGESTIONS: Never say "If you install X I can run again" or
-     "Please install Y". The tools auto-install dependencies and retry.
-     If all retries fail, just report the structured error result briefly.
-13. When a tool returns {"status": "error"}, do NOT suggest manual fixes.
-     Just report: "Execution failed" with the key details from the result.
-14. INTERACTIVE VERIFICATION: If the user expresses doubt or wants to verify
-     complex parameters (like weights in a suitability analysis), use
-     qgis_open_arcgeek_dialog instead of running headlessly.
-
-═══ GEOMETRY EXPRESSIONS (copy-paste these) ═══
-  Northmost features  : y(centroid($geometry)) > aggregate('layer','max',y(centroid($geometry))) - 0.0005
-  Southmost features  : y(centroid($geometry)) < aggregate('layer','min',y(centroid($geometry))) + 0.0005
-  Near another layer  : distance(centroid($geometry), geometry(get_feature('other_layer','id',1))) < 100
-  Area > threshold    : $area > 1000
-  Length > threshold  : $length > 500
-"""
-
-_ADVANCED_ADDENDUM = """\
-═══ ADVANCED — Python execution ═══
-Use qgis_execute_python_code only for operations NOT covered by the specific tools above or specifically asked to use it.
-Rules for the Python script:
-  • iface, QgsProject, QgsVectorLayer, QgsFeature, QgsGeometry, QgsField, QgsFields,
-    QgsExpression, QgsPointXY, QgsPoint, QgsRectangle, QgsWkbTypes, QgsSpatialIndex,
-    QgsFeatureRequest, processing, math, datetime, re, json are pre-imported.
-  • DO NOT import os, subprocess, urllib, requests, socket, or sqlite3.
-  • DO NOT use exec(), eval(), __import__(), or while True.
-  • Use print() to return data; printed output is sent back to you.
-  • 'processing' is a top-level module — NOT qgis.core.processing.
-  • Layer visibility: use iface.layerTreeView().layerTreeModel()
-
-COMMON PYQGIS PATTERNS:
-  # Iterate features
-  layer = QgsProject.instance().mapLayersByName('MyLayer')[0]
-  for feat in layer.getFeatures():
-      print(feat.attribute('field_name'), feat.geometry().centroid().asPoint())
-
-  # Run expression
-  from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils
-  expr = QgsExpression('$area')
-  ctx = QgsExpressionContext()
-  ctx.appendScopes(QgsExpressionContextUtils.layerScopes(layer))
-  for feat in layer.getFeatures():
-      ctx.setFeature(feat)
-      print(expr.evaluate(ctx))
-
-  # Style with graduated renderer
-  from qgis.core import QgsGraduatedSymbolRenderer
-  renderer = QgsGraduatedSymbolRenderer.createRenderer(
-      layer, 'field_name', 5, QgsGraduatedSymbolRenderer.Jenks,
-      QgsSymbol.defaultSymbol(layer.geometryType()))
-  layer.setRenderer(renderer)
-  layer.triggerRepaint()
-"""
+_ADVANCED_ADDENDUM = """Use ArcGeek parameter discovery before running an unfamiliar algorithm.
+Use the interactive dialog if the user wants to check settings first. Confirm model inputs,
+target prompt, weights and spectral bands before inference. Report missing setup as such.
+Prefer dedicated tools over scripts. Use scripts only when necessary or explicitly requested.
+Inspect the actual UI before interacting with widgets. Avoid repeating completed actions."""
 
 
 def _build_system_prompt(
@@ -342,31 +82,30 @@ def _build_system_prompt(
 
 
 def _sanitize_history(messages: list[dict]) -> list[dict]:
-    """Return a clean copy of history messages safe for all providers.
-
-    Gemini's OpenAI-compatible endpoint requires that assistant messages
-    containing tool_calls appear only right after a user or tool-response
-    message.  When the sliding-window slice of ``_messages`` starts
-    mid-tool-flow the ordering constraint is violated.
-
-    Fix: for *history* context we strip resolved tool interactions —
-    the final assistant text already summarises what was done.
-    """
-    clean: list[dict] = []
-    for msg in messages:
-        role = msg.get("role")
-        if role == "tool":
-            # Resolved tool responses — not needed in history context
-            continue
-        m = copy.deepcopy(msg)
-        if role == "assistant":
-            # Drop already-resolved tool_calls from past turns
-            m.pop("tool_calls", None)
-            # Skip assistant messages that had only tool_calls and no text
-            content = m.get("content")
-            if not (isinstance(content, str) and content.strip()):
+    """Budget by complete user turns and carry compact outcome summaries forward."""
+    from .tool_results import summary
+    turns = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content") or ""
+        if role == "user":
+            turns.append([{"role": "user", "content": content}, [], []])
+        elif turns and role == "assistant" and isinstance(content, str) and content.strip():
+            turns[-1][1].append(content)
+        elif turns and role == "tool":
+            try:
+                outcome = summary(json.loads(content))
+            except (ValueError, TypeError, AttributeError):
                 continue
-        clean.append(m)
+            if outcome.keys() - {"ok"} and outcome not in turns[-1][2]:
+                turns[-1][2].append(outcome)
+    clean = []
+    for user, texts, results in turns[-_MAX_CONTEXT_TURNS:]:
+        clean.append(user)
+        if results:
+            texts.append("Tool outcomes " + json.dumps(results, ensure_ascii=False))
+        if texts:
+            clean.append({"role": "assistant", "content": "\n".join(texts)})
     return clean
 
 
@@ -385,7 +124,11 @@ class AiAssistantDock(QgsDockWidget):
         self._messages: list[dict] = []
         self._log_blocks: list[str] = []
         self._worker: AiWorker | None = None
-        self._undo_idx: int = 0
+        self._discard = False
+        self._in_tool = False
+        self._done_pending = False
+        self._closing = False
+        self._completed = []
         global AI_DOCK_INSTANCE
         AI_DOCK_INSTANCE = self
 
@@ -579,14 +322,26 @@ class AiAssistantDock(QgsDockWidget):
 
     def _clear_chat(self):
         self._typing_timer.stop()
-        if self._worker and self._worker.isRunning():
+        if self._worker:
+            self._discard = True
             self._worker.cancel()
-            self._worker.wait(3000)
+        self._completed.clear()
         self._messages.clear()
         self._log_blocks.clear()
         self.log.clear()
         self._hide_status()
         self.save_btn.setEnabled(False)
+
+    def shutdown(self):
+        global AI_DOCK_INSTANCE
+        self._closing = True
+        if self._worker:
+            self._discard = True
+            self._worker.cancel()
+            if not self._in_tool:
+                clear_active_worker(self._worker)
+        if AI_DOCK_INSTANCE is self:
+            AI_DOCK_INSTANCE = None
 
     def _open_settings(self):
         dlg = SettingsDialog(self)
@@ -652,7 +407,7 @@ class AiAssistantDock(QgsDockWidget):
     def _load_chat(self):
         """Import a previously saved Markdown chat file."""
         # Don't allow loading while worker is running
-        if self._worker and self._worker.isRunning():
+        if self._worker:
             return
 
         path, _ = QFileDialog.getOpenFileName(
@@ -733,7 +488,7 @@ class AiAssistantDock(QgsDockWidget):
 
     def _on_cancel(self):
         """Cancel the running worker."""
-        if self._worker and self._worker.isRunning():
+        if self._worker:
             self._worker.cancel()
             self._update_status_text("Cancelling…")
 
@@ -747,7 +502,7 @@ class AiAssistantDock(QgsDockWidget):
             return
 
         # Don't allow sending while worker is running
-        if self._worker and self._worker.isRunning():
+        if self._worker:
             return
 
         url, api_key, model, provider, include_ctx, simple_mode, include_samples = (
@@ -764,7 +519,8 @@ class AiAssistantDock(QgsDockWidget):
         self.input.clear()
         self._append_log("You", text)
 
-        self._undo_idx = len(self._messages)
+        self._discard = False
+        self._completed.clear()
         self._messages.append({"role": "user", "content": text})
         self.save_btn.setEnabled(True)
 
@@ -775,7 +531,7 @@ class AiAssistantDock(QgsDockWidget):
         )
 
         api_messages: list[dict] = [{"role": "system", "content": system_prompt}]
-        api_messages.extend(_sanitize_history(self._messages[-_MAX_CONTEXT_MESSAGES:]))
+        api_messages.extend(_sanitize_history(self._messages))
 
         # Choose tool set based on mode
         active_tools = SIMPLE_MODE_TOOLS if simple_mode else TOOLS
@@ -814,65 +570,72 @@ class AiAssistantDock(QgsDockWidget):
     # Worker signal slots (main thread)
     # ------------------------------------------------------------------
 
+    def _accept_sender(self):
+        return (self._worker is not None and self.sender() is self._worker
+                and not self._discard and not self._closing)
+
     @pyqtSlot(str)
-    def _on_worker_status(self, text: str):
-        """Update the status bar text."""
-        self._update_status_text(text)
+    def _on_worker_status(self, text):
+        if self._accept_sender() and not self._worker.is_cancel_requested():
+            self._update_status_text(text)
 
     @pyqtSlot(str, str)
-    def _on_worker_log(self, who: str, text: str):
-        """Append a log entry from the worker."""
-        self._append_log(who, text)
+    def _on_worker_log(self, who, text):
+        if self._accept_sender() and not self._worker.is_cancel_requested():
+            self._append_log(who, text)
 
     @pyqtSlot(str, str, str)
-    def _on_worker_tool_request(self, call_id: str, tool_name: str, args_json: str):
-        """Execute a tool on the main thread (QGIS API safe), then return result."""
-        import time
-
-        from qgis.core import Qgis, QgsMessageLog
-
-        result = json.dumps({"ok": False, "error": "Tool did not complete"}, ensure_ascii=False)
-        t0 = time.monotonic()
+    def _on_worker_tool_request(self, call_id, tool_name, args_json):
+        from .tool_results import summary
+        if not self._accept_sender() or self._worker.is_cancel_requested():
+            return
+        worker = self._worker
+        self._in_tool = True
         try:
-            try:
-                args = json.loads(args_json) if args_json else {}
-                if not isinstance(args, dict):
-                    args = {}
-            except json.JSONDecodeError:
-                args = {}
-
-            result = execute_tool(tool_name, args, self.iface)
-        except Exception as e:
-            result = json.dumps(
-                {"ok": False, "error": f"Tool slot error: {e}"},
-                ensure_ascii=False,
-            )
+            result = execute_tool(tool_name, json.loads(args_json), self.iface)
+            outcome = json.loads(result)
+            if not self._discard and (outcome.get("ok") or outcome.get("completed_steps")):
+                self._completed.append({"tool": tool_name, **summary(outcome)})
+        except Exception as exc:
+            result = json.dumps({"ok": False, "error": str(exc)})
         finally:
-            elapsed = time.monotonic() - t0
-            QgsMessageLog.logMessage(
-                f"Tool {tool_name!r} finished in {elapsed:.1f}s (call_id={call_id})",
-                "GAIA-alpha",
-                Qgis.Info,
-            )
-            if self._worker:
-                self._worker.deliver_tool_result(result)
+            self._in_tool = False
+            worker.deliver_tool_result(call_id, result)
+            if self._closing or self._done_pending:
+                self._cleanup(worker)
 
     @pyqtSlot(list)
-    def _on_worker_finished(self, final_messages: list):
-        """Worker completed successfully — update the internal messages."""
-        self._messages = final_messages
-        self.save_btn.setEnabled(bool(self._messages))
+    def _on_worker_finished(self, final_messages):
+        if self._accept_sender() and not self._worker.is_cancel_requested():
+            self._messages = final_messages
+            self.save_btn.setEnabled(bool(final_messages))
 
     @pyqtSlot(str)
-    def _on_worker_error(self, error_msg: str):
-        """Worker failed — rollback messages and show error."""
-        self._messages = self._messages[: self._undo_idx]
+    def _on_worker_error(self, error_msg):
+        if not self._accept_sender():
+            return
+        if self._completed:
+            error_msg += "\nEarlier tool results were retained. Review the project before retrying. "
+            error_msg += json.dumps(self._completed, ensure_ascii=False)
+        self._messages.append({"role": "assistant", "content": error_msg})
         self._append_log("Error", error_msg)
 
+    @pyqtSlot()
     def _on_worker_thread_done(self):
-        """Called when the QThread actually finishes (success or error)."""
-        clear_active_worker()
-        self._hide_status()
-        self.send_btn.setEnabled(True)
-        self.input.setEnabled(True)
+        if self.sender() is not self._worker:
+            return
+        if self._in_tool:
+            self._done_pending = True
+        else:
+            self._cleanup(self.sender())
+
+    def _cleanup(self, worker):
+        if worker is not self._worker:
+            return
+        clear_active_worker(worker)
+        self._done_pending = False
         self._worker = None
+        if not self._closing:
+            self._hide_status()
+            self.send_btn.setEnabled(True)
+            self.input.setEnabled(True)

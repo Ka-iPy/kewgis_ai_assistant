@@ -130,9 +130,13 @@ Run state-of-the-art AI models without writing a single line of code:
 | **Moondream VLM** | Describe what's visible in satellite imagery |
 | **Semantic Segmentation** | Classify land cover types across a region |
 | **Instance Segmentation** | Identify individual objects (buildings, cars, etc.) |
-| **OmniWaterMask** | Detect water bodies from any imagery |
+| **OmniWaterMask** | Detect water in multispectral imagery with red, green, blue and NIR bands |
 
-> 💡 **No setup hassle** — all deep learning dependencies are automatically installed in an isolated environment. Your existing QGIS installation stays untouched.
+Use **Plugins → GAIA → GeoAI Setup** to install optional model packages in the bundled manager’s isolated Python environment. Settings reports the interpreter and missing capabilities. Chat package installation targets this environment only. Model weights may require a separate download.
+
+SAM needs a target prompt. Semantic and instance segmentation require matching trained weights and input channels. Water detection needs a band order. Check the reported model when tree detection falls back to SAM. A result with zero detections adds no layer. For imagery services, Gaia renders the requested raster alone at the current canvas extent.
+
+The HLS search checks up to 50 scenes, favors the largest coverage of the requested area and uses lower cloud cover to break ties. It loads one temporary GeoTIFF band, defaulting to red B04. Save temporary results permanently before closing QGIS.
 
 ---
 
@@ -159,7 +163,7 @@ Copy the `kewgis_ai_assistant` folder into your QGIS plugins directory:
 ~/.local/share/QGIS/QGIS3/profiles/default/python/plugins/
 ```
 
-> 💡 **No extra software needed.** The plugin works with QGIS's built-in Python environment. No `pip install`, no terminal commands.
+Enable QGIS Processing. Kriging also requires NumPy, SciPy and PyKrige in the QGIS interpreter. The GeoAI environment is separate.
 
 ### 2. Enable It in QGIS
 
@@ -171,17 +175,32 @@ Open the GAIA Settings dialog and enter your API key for your preferred AI provi
 
 ### 4. Start Chatting!
 
-Open the **GAIA-alpha** panel from the toolbar and start typing your requests in plain English.
+Open **Plugins → GAIA → GAIA-alpha** and start typing your requests in plain English.
 
 ---
 
-## 🔒 Built-in Safety
+## Editing and reviewing results
 
-- All AI-generated code is reviewed by a **multi-layer security system** before it runs.
-- **Simple Mode** disables code execution entirely for extra peace of mind.
-- Your API keys are stored locally and never leave your machine.
+- Use an exact layer ID when names overlap. Gaia groups edits in an existing edit session and leaves the session open. In-place coordinate and geometry calculations require **OVERWRITE_FIELDS** to replace existing values.
+- Ask Gaia to list layers to see which action can be undone. Undo covers tracked additions and styles. Cancelling a workflow leaves earlier completed steps in place. Review the results before retrying.
+- Distance and density tools use metres and a projected measurement CRS. Specify a suitable local projection for wide areas. Buffered density uses the area of the buffered zone.
+- Simple Mode limits available tools and omits scripting. Review generated code and work on copies of important datasets. Requests go to the configured provider and may include project context, samples and tool results.
 
----
+## Regression checks
+
+Run these commands from the checkout in a QGIS-enabled Python environment with Processing and pytest available. The interpolation test also needs PyKrige.
+
+```sh
+QT_QPA_PLATFORM=offscreen python -m pytest -q tests
+```
+
+Run the bundled GeoAI import and menu checks separately with PyQt6 and pytest.
+
+```sh
+QT_QPA_PLATFORM=offscreen python -m pytest -q geoai/qgis_plugin/tests
+```
+
+The tests use disposable datasets and simulated model and provider responses. They do not download weights or use live API keys.
 
 ## 📋 Requirements
 

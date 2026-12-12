@@ -23,6 +23,7 @@ def run_geoai_task(
     action: str,
     params: Dict[str, Any],
     progress_callback: ProgressCallback = None,
+    on_started: Optional[Callable] = None,
 ) -> Any:
     """Run a geoai task in a subprocess and return its JSON-serializable result."""
     if not venv_exists():
@@ -60,6 +61,8 @@ def run_geoai_task(
     )
 
     try:
+        if on_started:
+            on_started(proc)
         if proc.stdin is None or proc.stdout is None:
             raise RuntimeError("Failed to create pipes for geoai task worker")
 
@@ -100,36 +103,17 @@ def run_geoai_task(
                 raise RuntimeError(error_msg)
 
         returncode = proc.wait()
-        if returncode != 0:
-            stderr_text = ""
+        if returncode != 0 or final_result is None:
+            msg = (f"geoai task worker exited with code {returncode}" if returncode
+                   else "geoai task worker produced no result")
+            if returncode == -9:
+                msg += " (SIGKILL). The worker may have run out of memory."
             if stderr_file is not None:
                 try:
                     stderr_file.seek(0)
-                    stderr_text = stderr_file.read()
-                except Exception:
+                    msg += "\n" + stderr_file.read(2000)
+                except OSError:
                     pass
-            if final_result is None:
-                msg = f"geoai task worker exited with code {returncode}"
-                if returncode == -9:
-                    msg += (
-                        " (SIGKILL). This usually means the OS killed the worker "
-                        "process (often due to out-of-memory)."
-                    )
-                if stderr_text:
-                    msg += f"\n{stderr_text[:2000]}"
-                raise RuntimeError(msg)
-
-        if final_result is None:
-            stderr_text = ""
-            if stderr_file is not None:
-                try:
-                    stderr_file.seek(0)
-                    stderr_text = stderr_file.read()
-                except Exception:
-                    pass
-            msg = "geoai task worker produced no result"
-            if stderr_text:
-                msg += f"\n{stderr_text[:2000]}"
             raise RuntimeError(msg)
 
         return final_result

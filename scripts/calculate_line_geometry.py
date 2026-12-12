@@ -1,12 +1,9 @@
 from qgis.PyQt.QtCore import QCoreApplication, QVariant
 from qgis.core import (QgsProcessingAlgorithm, QgsProcessingParameterVectorLayer,
                        QgsProcessingParameterBoolean, QgsProcessingParameterCrs,
-                       QgsProcessingParameterEnum, QgsField, QgsDistanceArea,
-                       QgsProject, QgsWkbTypes, QgsProcessingParameterNumber,
-                       QgsFeatureSink, QgsProcessingException,
-                       QgsProcessingParameterFeatureSink, QgsUnitTypes, QgsExpression,
-                       QgsExpressionContext, QgsExpressionContextUtils, QgsFeature,
-                       QgsCoordinateTransform)
+                       QgsProcessingParameterEnum, QgsField, QgsWkbTypes, QgsProcessingParameterNumber,
+                       QgsProcessingException,
+                       QgsProcessingParameterFeatureSink, QgsUnitTypes)
 
 class CalculateLineGeometryAlgorithm(QgsProcessingAlgorithm):
     INPUT = 'INPUT'
@@ -116,6 +113,14 @@ class CalculateLineGeometryAlgorithm(QgsProcessingAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterBoolean(
+                "OVERWRITE_FIELDS",
+                self.tr("Replace values in existing output fields when updating in place"),
+                defaultValue=False,
+                optional=True,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterCrs(
                 self.CRS,
                 self.tr('CRS for calculations'),
@@ -138,6 +143,8 @@ class CalculateLineGeometryAlgorithm(QgsProcessingAlgorithm):
         selected_only = self.parameterAsBool(parameters, self.SELECTED_ONLY, context)
         update_existing = self.parameterAsBool(parameters, self.UPDATE_EXISTING, context)
 
+        if source is None:
+            raise QgsProcessingException("Missing input layer")
         if not crs.isValid():
             crs = source.crs()
 
@@ -145,68 +152,11 @@ class CalculateLineGeometryAlgorithm(QgsProcessingAlgorithm):
         unit_suffix = self.get_abbreviated_unit_name(unit)
         length_field = f'l_{unit_suffix}'
 
-        conv_factor = QgsUnitTypes.fromUnitToUnitFactor(crs.mapUnits(), unit)
-
-        fields = source.fields()
-        if length_field not in fields.names():
-            fields.append(QgsField(length_field, QVariant.Double, len=20, prec=precision))
-
-        if update_existing:
-            if length_field not in source.fields().names():
-                source.dataProvider().addAttributes([QgsField(length_field, QVariant.Double, len=20, prec=precision)])
-                source.updateFields()
-            sink = source
-            sink_id = self.INPUT
-        else:
-            (sink, dest_id) = self.parameterAsSink(parameters, self.OUTPUT, context,
-                                                   fields, source.wkbType(), source.crs())
-
-        features = source.getSelectedFeatures() if selected_only else source.getFeatures()
-        total = 100.0 / (source.selectedFeatureCount() if selected_only else source.featureCount())
-
-        distance_area = QgsDistanceArea()
-        distance_area.setEllipsoid(crs.ellipsoidAcronym())
-        distance_area.setSourceCrs(source.crs(), QgsProject.instance().transformContext())
-
-        transform = QgsCoordinateTransform(source.crs(), crs, QgsProject.instance()) if source.crs() != crs else None
-
-        if update_existing:
-            source.startEditing()
-
-        for current, feature in enumerate(features):
-            if feedback.isCanceled():
-                break
-
-            if calculation_method == 1:  # Ellipsoidal
-                length = distance_area.measureLength(feature.geometry())
-            else:  # Cartesian
-                if transform:
-                    transformed_geom = feature.geometry()
-                    transformed_geom.transform(transform)
-                    length = transformed_geom.length()
-                else:
-                    length = feature.geometry().length()
-
-            length = length * conv_factor
-            length = round(length, precision)
-
-            if update_existing:
-                idx = source.fields().indexOf(length_field)
-                source.changeAttributeValue(feature.id(), idx, length)
-            else:
-                new_feature = QgsFeature(fields)
-                new_feature.setGeometry(feature.geometry())
-                for field in source.fields():
-                    new_feature[field.name()] = feature[field.name()]
-                new_feature[length_field] = length
-                sink.addFeature(new_feature, QgsFeatureSink.FastInsert)
-
-            feedback.setProgress(int(current * total))
-
-        if update_existing:
-            source.commitChanges()
-
-        return {self.OUTPUT: sink.id() if update_existing else dest_id}
+        from .feature_calculator import calculate, measurements
+        fields = [QgsField(length_field, QVariant.Double, len=20, prec=precision)]
+        evaluate = measurements(source, crs, context, calculation_method == 1, unit, precision)
+        return calculate(self, parameters, context, feedback, source, fields, evaluate,
+                         update=update_existing, selected=selected_only)
 
     def get_abbreviated_unit_name(self, unit):
         unit_str = QgsUnitTypes.toString(unit).lower()

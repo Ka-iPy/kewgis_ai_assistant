@@ -53,12 +53,13 @@ def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
     url = s.value("api_endpoint", "https://api.openai.com/v1/chat/completions", str)
     api_key = s.value("api_key", "", str)
     model = s.value("model", "gpt-4o-mini", str)
+    provider = s.value("provider", "OpenAI", str)
     s.endGroup()
 
     if not url:
         raise ValueError("API endpoint not configured — open Settings to configure it")
 
-    agent = WorkflowAgent(iface, url, api_key, model)
+    agent = WorkflowAgent(iface, url, api_key, model, provider)
     return agent.run(goal, context)
 
 
@@ -78,6 +79,11 @@ def _tool_plan_and_execute(iface, args: dict[str, Any]) -> dict[str, Any]:
     },
 )
 def _tool_web_search(iface, args):
+    from .background import run_io
+    return run_io(_search, args)
+
+
+def _search(args):
     query = args["query"]
     max_results = args.get("max_results", 5)
 

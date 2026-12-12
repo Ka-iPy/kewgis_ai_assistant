@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .background import background_io
+
 import json
 import tempfile
 import urllib.parse
@@ -11,17 +13,14 @@ from typing import Any, Optional
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsFeature,
-    QgsField,
     QgsGeometry,
     QgsMapLayer,
     QgsPointXY,
     QgsProject,
     QgsRasterLayer,
-    QgsSymbol,
     QgsVectorLayer,
 )
 from qgis.PyQt.QtCore import QVariant
-from qgis.PyQt.QtGui import QColor
 
 
 # =====================================================================
@@ -65,14 +64,20 @@ def iface_canvas_crs_authid(iface) -> str:
 
 
 def require_layer(layer_name: str) -> QgsMapLayer:
-    """Finds a layer by name (case-insensitive) or raises a clean ValueError."""
-    if not layer_name:
+    """An exact layer ID is unambiguous even when display names collide."""
+    target = str(layer_name or "").strip()
+    if not target:
         raise ValueError("layer_name is required")
-    target = layer_name.lower().strip()
-    for layer in QgsProject.instance().mapLayers().values():
-        if layer.name().lower() == target:
-            return layer
-    raise ValueError(f"Layer not found: {layer_name!r}")
+    layers = QgsProject.instance().mapLayers()
+    if target in layers:
+        return layers[target]
+    matches = [l for l in layers.values() if l.name().strip().casefold() == target.casefold()]
+    if len(matches) > 1:
+        ids = ", ".join(layer.id() for layer in matches)
+        raise ValueError(f"Ambiguous layer {target!r}. Specify a layer ID from {ids}")
+    if not matches:
+        raise ValueError(f"Layer not found: {target!r}")
+    return matches[0]
 
 
 def require_vector_layer(layer_name: str) -> QgsVectorLayer:
@@ -96,60 +101,79 @@ def coerce_bool(val: Any) -> bool:
 # =====================================================================
 
 
-def revert_set_color(layer_name: str, prev_color: str) -> None:
-    try:
-        layer = require_vector_layer(layer_name)
-        color = QColor(prev_color)
-        if color.isValid() and layer.renderer().symbol() is not None:
-            layer.renderer().symbol().setColor(color)
-            layer.triggerRepaint()
-    except ValueError:
-        pass
+def feature_signature(feature):
+    if not feature.isValid():
+        raise ValueError("Feature is no longer present")
+    return bytes(feature.geometry().asWkb()), feature.attributes()
 
 
-def revert_add_features(layer_name: str, feature_data: list[dict[str, Any]]) -> None:
-    """Re-add serialised features to a layer (true undo for add-WKT)."""
-    try:
-        layer = require_vector_layer(layer_name)
-        feats: list[QgsFeature] = []
-        for fd in feature_data:
-            feat = QgsFeature(layer.fields())
-            feat.setGeometry(QgsGeometry.fromWkt(fd["wkt"]))
-            for fname, fval in fd.get("attributes", {}).items():
-                idx = layer.fields().indexFromName(fname)
-                if idx >= 0:
-                    feat.setAttribute(idx, fval)
-            feats.append(feat)
+def revert_add_features(layer_id, signatures, command=None):
+    """Undo a pending command or delete the exact unchanged committed rows."""
+    from ..vector_edits import edit_layer
+    layer = QgsProject.instance().mapLayer(layer_id)
+    if layer is None:
+        raise ValueError("Original layer is no longer in the project")
+    for fid, expected in signatures.items():
+        if feature_signature(layer.getFeature(fid)) != expected:
+            raise ValueError(f"Feature {fid} has changed since insertion")
+    if command is not None:
+        stack = layer.undoStack()
+        if not layer.isEditable() or not stack.canUndo() or stack.undoText() != command:
+            raise ValueError("The original command is no longer the latest pending edit")
+        stack.undo()
+    else:
+        if layer.isEditable():
+            raise ValueError("Finish the current edit session before undoing committed additions")
+        with edit_layer(layer, "Gaia: revert feature additions"):
+            if not layer.deleteFeatures(list(signatures)):
+                raise ValueError("Could not delete all added features")
+    if any(layer.getFeature(fid).isValid() for fid in signatures):
+        raise ValueError("Undo could not be verified")
+    layer.updateExtents()
+    layer.triggerRepaint()
 
-        if layer.startEditing():
-            for feat in feats:
-                layer.addFeature(feat)
-            layer.commitChanges()
-        layer.updateExtents()
+
+def _renderer_xml(renderer):
+    from qgis.PyQt.QtXml import QDomDocument
+    from qgis.core import QgsReadWriteContext
+    doc = QDomDocument("style")
+    doc.appendChild(renderer.save(doc, QgsReadWriteContext()))
+    return doc.toString()
+
+
+def revert_renderers(saved):
+    project = QgsProject.instance()
+    layers = []
+    for key, previous, expected in saved:
+        layer = project.mapLayer(key)
+        if layer is None or not layer.renderer():
+            raise ValueError("A styled layer is no longer in the project")
+        if _renderer_xml(layer.renderer()) != expected:
+            raise ValueError(f"The style on {layer.name()} was changed after Gaia applied it")
+        layers.append((layer, previous))
+    for layer, previous in layers:
+        layer.setRenderer(previous.clone())
         layer.triggerRepaint()
-    except Exception:
-        pass
 
 
-def revert_delete_features(layer_name: str, feature_ids: list[int]) -> None:
-    """Delete features by ID (used to undo an import of external features)."""
-    try:
-        layer = require_vector_layer(layer_name)
-        if layer.startEditing():
-            layer.deleteFeatures(feature_ids)
-            layer.commitChanges()
+def apply_renderers(changes, label):
+    from .state import tracker
+    if not changes:
+        return
+    if len({layer.id() for layer, _ in changes}) != len(changes):
+        raise ValueError("Each layer may be styled only once per operation")
+    if any(not layer.renderer() for layer, _ in changes):
+        raise ValueError("A vector layer has no current renderer")
+    saved = [(layer.id(), layer.renderer().clone(), _renderer_xml(renderer))
+             for layer, renderer in changes]
+    for layer, renderer in changes:
+        layer.setRenderer(renderer)
         layer.triggerRepaint()
-    except ValueError:
-        pass
+    tracker.push(label, revert_renderers, saved)
 
 
-def revert_renderer(layer_name: str, saved_renderer: Any) -> None:
-    try:
-        layer = require_vector_layer(layer_name)
-        layer.setRenderer(saved_renderer)
-        layer.triggerRepaint()
-    except ValueError:
-        pass
+def apply_renderer(layer, renderer):
+    apply_renderers([(layer, renderer)], f"style on {layer.name()}")
 
 
 # =====================================================================
@@ -159,6 +183,7 @@ def revert_renderer(layer_name: str, saved_renderer: Any) -> None:
 _HTTP_UA = "GAIA-alpha/0.2 (QGIS plugin; geospatial API client)"
 
 
+@background_io
 def http_get_json(
     url: str,
     headers: Optional[dict[str, str]] = None,
@@ -173,6 +198,7 @@ def http_get_json(
         return json.loads(resp.read().decode("utf-8"))
 
 
+@background_io
 def http_get_bytes(
     url: str,
     headers: Optional[dict[str, str]] = None,
@@ -187,6 +213,7 @@ def http_get_bytes(
         return resp.read()
 
 
+@background_io
 def http_post_form(
     url: str,
     data: dict[str, str],
@@ -208,6 +235,7 @@ def http_post_form(
         return json.loads(resp.read().decode("utf-8"))
 
 
+@background_io
 def http_post_json(
     url: str,
     payload: dict[str, Any],

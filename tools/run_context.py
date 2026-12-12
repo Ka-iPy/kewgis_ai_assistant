@@ -17,10 +17,11 @@ def set_active_worker(worker: Any) -> None:
         _active_worker = worker
 
 
-def clear_active_worker() -> None:
+def clear_active_worker(worker=None) -> None:
     global _active_worker
     with _active_worker_lock:
-        _active_worker = None
+        if worker is None or _active_worker is worker:
+            _active_worker = None
 
 
 def is_cancel_requested() -> bool:
@@ -45,7 +46,7 @@ def pump_gui_events(max_iterations: int = 1) -> None:
         if app is None:
             return
         for _ in range(max(1, max_iterations)):
-            app.processEvents(QEventLoop.AllEvents, 50)
+            app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
     except Exception:
         pass
 
@@ -81,8 +82,8 @@ class GaiaProcessingFeedback:
                 super().setProgress(progress)
                 pump_gui_events()
 
-            def pushInfo(self, info: str, fatal: bool = False) -> None:
-                super().pushInfo(info, fatal)
+            def pushInfo(self, info: str) -> None:
+                super().pushInfo(info)
                 pump_gui_events()
 
         self._impl = _Feedback(self)
@@ -108,10 +109,12 @@ def run_processing(
 
     pump_gui_events()
     try:
-        if context is not None:
-            return processing.run(
-                algorithm, parameters, feedback=fb.feedback, context=context
-            )
-        return processing.run(algorithm, parameters, feedback=fb.feedback)
+        if is_cancel_requested():
+            raise RuntimeError("Cancelled by user.")
+        extra = {} if context is None else {"context": context}
+        result = processing.run(algorithm, parameters, feedback=fb.feedback, **extra)
+        if fb.feedback.isCanceled():
+            raise RuntimeError("Cancelled by user.")
+        return result
     finally:
         pump_gui_events()
